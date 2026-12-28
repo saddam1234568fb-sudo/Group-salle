@@ -113,11 +113,15 @@ function createDefaultDB() {
         '💡 Need help? Tap <b>🆘 Help</b> to chat directly with Admin.',
       tutorialUrl: '',
       reviewLink: 'https://t.me/telegram',
+      reviewChannelId: '',
       reviewTextBn: '⭐ আমাদের সন্তুষ্ট গ্রাহকদের রিয়েল রিভিউ ও পেমেন্ট প্রুফ দেখতে নিচের বাটনে ক্লিক করুন 👇',
       reviewTextEn: '⭐ Tap below to view verified customer reviews and payment proofs 👇',
       demoLink: 'https://t.me/telegram',
       demoTextBn: '👀 কেনার আগে আমাদের গ্রুপের কোয়ালিটি ও কনটেন্ট দেখতে ডেমো গ্রুপ ভিজিট করুন 👇',
       demoTextEn: '👀 Visit our demo group to preview content quality before purchasing 👇',
+      autoBroadcastSale: true,
+      autoPostReviewChannel: true,
+      postScreenshotWithSpoiler: false,
       forceJoinEnabled: false,
       forceJoinChannel: '',
       referralTarget: 10,
@@ -254,6 +258,7 @@ function createDefaultDB() {
     users: {},
     orders: [],
     orderSeq: 1001,
+    managers: {}, // userId -> { name, perms: {...}, addedAt }
     supportMap: {}, // adminMsgId -> userId (for direct reply routing)
   };
 }
@@ -271,6 +276,7 @@ function loadDB() {
       users: raw.users && typeof raw.users === 'object' ? raw.users : {},
       orders: Array.isArray(raw.orders) ? raw.orders : [],
       orderSeq: Number(raw.orderSeq) || 1001,
+      managers: raw.managers && typeof raw.managers === 'object' ? raw.managers : {},
       supportMap: raw.supportMap && typeof raw.supportMap === 'object' ? raw.supportMap : {},
     };
   } catch (err) {
@@ -305,8 +311,178 @@ const userStates = new Map(); // userId -> { step, data }
 /* =========================================================
    3. HELPERS & SAFE FORMATTING
    ========================================================= */
-function isAdmin(userId) {
+const MANAGER_PERMS = [
+  { key: 'approvePayments', label: 'পেমেন্ট রিভিউ' },
+  { key: 'manageGroups', label: 'গ্রুপ ম্যানেজ' },
+  { key: 'manualGrant', label: 'ম্যানুয়াল/রিমুভ' },
+  { key: 'managePayments', label: 'পেমেন্ট সেটিংস' },
+  { key: 'broadcast', label: 'ব্রডকাস্ট' },
+  { key: 'manageTexts', label: 'ওয়েলকাম/লিংক' },
+  { key: 'supportReply', label: 'সাপোর্ট রিপ্লাই' },
+  { key: 'viewStats', label: 'রিপোর্ট' },
+  { key: 'manageUsers', label: 'ইউজার ম্যানেজ' },
+];
+
+function isSuperAdmin(userId) {
   return ADMIN_IDS.has(String(userId));
+}
+
+function isAdmin(userId) {
+  const id = String(userId);
+  return ADMIN_IDS.has(id) || Boolean(DB.managers && DB.managers[id]);
+}
+
+function hasPerm(userId, permKey) {
+  const id = String(userId);
+  if (ADMIN_IDS.has(id)) return true;
+  const mgr = DB.managers && DB.managers[id];
+  if (!mgr || !mgr.perms) return false;
+  return Boolean(mgr.perms[permKey]);
+}
+
+function getStaffIds(permKey) {
+  const ids = new Set(Array.from(ADMIN_IDS));
+  if (DB.managers && typeof DB.managers === 'object') {
+    for (const [id, mgr] of Object.entries(DB.managers)) {
+      if (!permKey || (mgr && mgr.perms && mgr.perms[permKey])) {
+        ids.add(String(id));
+      }
+    }
+  }
+  return Array.from(ids);
+}
+
+function isPremiumUser(userId) {
+  const uid = String(userId);
+  return DB.orders.some((o) => o.userId === uid && o.status === 'approved' && !o.removed);
+}
+
+function maskBuyerName(name) {
+  const clean = String(name || 'User').trim();
+  if (clean.length <= 2) return clean.charAt(0) + '•••';
+  return clean.slice(0, 2) + '•'.repeat(Math.min(6, Math.max(3, clean.length - 2)));
+}
+
+function maskTrxId(trxId, proofType) {
+  const clean = String(trxId || '').trim();
+  if (!clean) return '••••••';
+  if (proofType === 'last4' || /^\d{4}$/.test(clean)) return '••••' + clean.slice(-2);
+  if (clean.length <= 4) return '••' + clean.slice(-2);
+  return clean.slice(0, 2) + '••••••' + clean.slice(-2);
+}
+
+function extractForwardedUser(msg) {
+  if (!msg) return null;
+  if (msg.forward_origin && msg.forward_origin.type === 'user' && msg.forward_origin.sender_user) {
+    const u = msg.forward_origin.sender_user;
+    return {
+      id: String(u.id),
+      name: [u.first_name, u.last_name].filter(Boolean).join(' ').trim() || 'User',
+      username: u.username ? String(u.username) : '',
+    };
+  }
+  if (msg.forward_from && !msg.forward_from.is_bot) {
+    const u = msg.forward_from;
+    return {
+      id: String(u.id),
+      name: [u.first_name, u.last_name].filter(Boolean).join(' ').trim() || 'User',
+      username: u.username ? String(u.username) : '',
+    };
+  }
+  return null;
+}
+
+async function fastBroadcast(userIds, sendFn) {
+  const BATCH_SIZE = 20;
+  let sentOk = 0;
+  let failed = 0;
+  for (let i = 0; i < userIds.length; i += BATCH_SIZE) {
+    const batch = userIds.slice(i, i + BATCH_SIZE);
+    const results = await Promise.allSettled(batch.map((id) => sendFn(id)));
+    for (const r of results) {
+      if (r.status === 'fulfilled') sentOk++;
+      else failed++;
+    }
+    if (i + BATCH_SIZE < userIds.length) {
+      await new Promise((res) => setTimeout(res, 110));
+    }
+  }
+  return { sentOk, failed };
+}
+
+async function announceSale(order) {
+  const isManual = order.methodId === 'manual';
+  const isRef = order.methodId === 'referral';
+  const curr = isRef ? 'Free (Referral)' : isManual ? 'VIP Grant' : order.currency === 'USDT' ? `$${order.amount} USDT` : `${order.amount} BDT`;
+  const maskedBuyer = maskBuyerName(order.userName);
+  const maskedTrx = isManual || isRef ? 'HIDDEN' : maskTrxId(order.trxId, order.proofType);
+
+  const reviewCaption =
+    `🎉 <b>নতুন প্রিমিয়াম মেম্বারশিপ সফল!</b>\n` +
+    `━━━━━━━━━━━━━━━━━━━━\n` +
+    `👑 গ্রুপ: <b>${esc(order.groupName)}</b>\n` +
+    `👤 ক্রেতা: <b>${esc(maskedBuyer)}</b> <i>(প্রাইভেট)</i>\n` +
+    `💳 মাধ্যম: <b>${esc(order.methodName)}</b>\n` +
+    `💰 মূল্য: <b>${esc(curr)}</b>\n` +
+    `🧾 TrxID: <code>${esc(maskedTrx)}</code> <i>(নিরাপত্তার জন্য ঢেকে রাখা)</i>\n` +
+    `🔒 ব্যালেন্স ও ব্যক্তিগত তথ্য সুরক্ষিত\n` +
+    `🕒 সময়: ${fmtDate(order.approvedAt || Date.now())}\n` +
+    `━━━━━━━━━━━━━━━━━━━━\n` +
+    `✅ <i>অটো-ভেরিফাইড সেল · আপনিও নিতে নিচের বাটনে ক্লিক করুন!</i>`;
+
+  const botUrl = BOT_USERNAME ? `https://t.me/${BOT_USERNAME}?start=buy` : '';
+  const channelKb = botUrl
+    ? { inline_keyboard: [[{ text: '👑 প্রিমিয়াম গ্রুপ কিনুন', url: botUrl }]] }
+    : undefined;
+
+  // 1) Auto-post to Customer Review Channel
+  const reviewTarget = String(DB.settings.reviewChannelId || '').trim();
+  if (DB.settings.autoPostReviewChannel && reviewTarget) {
+    const chId = reviewTarget.startsWith('@') || /^-?\d+$/.test(reviewTarget) ? reviewTarget : `@${reviewTarget}`;
+    try {
+      if (DB.settings.postScreenshotWithSpoiler && order.screenshotFileId) {
+        await tgCall('sendPhoto', {
+          chat_id: chId,
+          photo: order.screenshotFileId,
+          caption: reviewCaption.slice(0, 1020),
+          parse_mode: 'HTML',
+          has_spoiler: true,
+          reply_markup: channelKb,
+        });
+      } else {
+        await tgCall('sendMessage', {
+          chat_id: chId,
+          text: reviewCaption,
+          parse_mode: 'HTML',
+          reply_markup: channelKb,
+        });
+      }
+    } catch (err) {
+      console.warn('Auto review channel post failed:', err.message);
+    }
+  }
+
+  // 2) Auto-broadcast to all bot users (fast parallel batches, no buyer PII leaked!)
+  if (DB.settings.autoBroadcastSale) {
+    const ids = Object.keys(DB.users).filter((id) => !DB.users[id].banned && id !== String(order.userId));
+    const userMsg =
+      `🔥 <b>নতুন ভিআইপি সেল আপডেট!</b>\n` +
+      `━━━━━━━━━━━━━━━━━━━━\n` +
+      `এইমাত্র একজন সদস্য <b>${esc(order.groupName)}</b>-এ জয়েন করেছেন! 🎉\n` +
+      `💳 মাধ্যম: <b>${esc(order.methodName)}</b> · 💰 <b>${esc(curr)}</b>\n` +
+      `🔒 <i>ক্রেতার পরিচয় ও পেমেন্ট তথ্য সম্পূর্ণ গোপন রাখা হয়েছে।</i>`;
+    const kb = {
+      inline_keyboard: [[{ text: '👑 আমিও প্রিমিয়াম নেব', callback_data: `grp:${order.groupId}` }]],
+    };
+    fastBroadcast(ids, (uid) =>
+      tgCall('sendMessage', {
+        chat_id: uid,
+        text: userMsg,
+        parse_mode: 'HTML',
+        reply_markup: kb,
+      })
+    ).catch(() => {});
+  }
 }
 
 function esc(val) {
@@ -508,11 +684,17 @@ async function generateInviteLink(group) {
    ========================================================= */
 function mainMenuKeyboard(userId) {
   const isEn = getLang(userId) === 'en';
+  const reviewUrl = safeUrl(DB.settings.reviewLink);
+  const demoUrl = safeUrl(DB.settings.demoLink);
   const rows = [
     [{ text: isEn ? '👑 Premium Group List' : '👑 প্রিমিয়াম গ্রুপ লিস্ট', callback_data: 'groups' }],
     [
-      { text: isEn ? '⭐ Customer Reviews' : '⭐ কাস্টমার রিভিউ', callback_data: 'reviews' },
-      { text: isEn ? '👀 Demo Group' : '👀 ডেমো গ্রুপ', callback_data: 'demo' },
+      reviewUrl
+        ? { text: isEn ? '⭐ Customer Reviews' : '⭐ কাস্টমার রিভিউ', url: reviewUrl }
+        : { text: isEn ? '⭐ Customer Reviews' : '⭐ কাস্টমার রিভিউ', callback_data: 'reviews' },
+      demoUrl
+        ? { text: isEn ? '👀 Demo Group' : '👀 ডেমো গ্রুপ', url: demoUrl }
+        : { text: isEn ? '👀 Demo Group' : '👀 ডেমো গ্রুপ', callback_data: 'demo' },
     ],
     [
       { text: isEn ? '👤 My Account' : '👤 আমার একাউন্ট', callback_data: 'account' },
@@ -525,7 +707,7 @@ function mainMenuKeyboard(userId) {
     [{ text: isEn ? '🆘 Help (Message Admin)' : '🆘 সাহায্য (এডমিনকে মেসেজ)', callback_data: 'support' }],
   ];
   if (isAdmin(userId)) {
-    rows.push([{ text: '🛡️ এডমিন প্যানেল (/admin)', callback_data: 'adm' }]);
+    rows.push([{ text: isSuperAdmin(userId) ? '🛡️ এডমিন প্যানেল (/admin)' : '👮 ম্যানেজার প্যানেল (/admin)', callback_data: 'adm' }]);
   }
   return { inline_keyboard: rows };
 }
@@ -666,7 +848,7 @@ async function showPaymentDetails(chatId, userId, groupId, methodId, messageId) 
     `${instr}\n\n` +
     `📎 <b>${isEn ? 'Required to submit' : 'যা যা দিতে হবে'}:</b>\n` +
     `• ${isEn ? 'Payment Screenshot (Photo)' : 'পেমেন্টের স্ক্রিনশট (ছবি)'}\n` +
-    `• ${isEn ? 'Transaction ID (TrxID)' : 'Transaction ID (TrxID)'}\n` +
+    `• ${isEn ? 'TrxID OR last 4 digits of sender number' : 'TrxID অথবা যে নাম্বার থেকে পাঠিয়েছেন তার শেষ ৪ ডিজিট'}\n` +
     `━━━━━━━━━━━━━━━━━━━━\n` +
     (isEn
       ? '👇 After sending payment, tap <b>I Have Paid</b> below:'
@@ -780,9 +962,13 @@ async function showMyPurchases(chatId, userId, messageId) {
     body =
       '\n' +
       approved
-        .map((o, idx) => `${idx + 1}. <b>${esc(o.groupName)}</b> (#${o.id})\n   🕒 ${fmtDate(o.approvedAt || o.createdAt)}`)
+        .map(
+          (o, idx) =>
+            `${idx + 1}. <b>${esc(o.groupName)}</b> (#${o.id})${o.removed ? (isEn ? ' <i>(Removed)</i>' : ' <i>(রিমুভড)</i>') : ''}\n   🕒 ${fmtDate(o.approvedAt || o.createdAt)}`
+        )
         .join('\n\n');
     for (const o of approved.slice(0, 6)) {
+      if (o.removed) continue;
       const link = safeUrl(o.deliveredLink);
       if (link) {
         rows.push([{ text: `🚀 ${o.groupName}`, url: link }]);
@@ -845,30 +1031,45 @@ async function showReferral(chatId, userId, messageId) {
 /* =========================================================
    6. ADMIN PANEL SCREENS (/admin)
    ========================================================= */
-function adminHomeKeyboard() {
+function adminHomeKeyboard(userId) {
   const pendingCount = DB.orders.filter((o) => o.status === 'pending').length;
-  return {
-    inline_keyboard: [
-      [
-        { text: '📊 রিপোর্ট', callback_data: 'adm_stats' },
-        { text: `⏳ পেন্ডিং (${pendingCount})`, callback_data: 'adm_pending' },
-      ],
-      [
-        { text: '👑 গ্রুপ ম্যানেজ', callback_data: 'adm_groups' },
-        { text: '💳 পেমেন্ট সেটিংস', callback_data: 'adm_payments' },
-      ],
-      [
-        { text: '🎨 ওয়েলকাম ও টেক্সট', callback_data: 'adm_texts' },
-        { text: '🔗 লিংক ও রেফারেল', callback_data: 'adm_links' },
-      ],
-      [
-        { text: '📢 ব্রডকাস্ট', callback_data: 'adm_broadcast' },
-        { text: '👤 ইউজার ম্যানেজ', callback_data: 'adm_users' },
-      ],
-      [{ text: '💾 ব্যাকআপ ও রিস্টোর', callback_data: 'adm_backup' }],
-      [{ text: '⬅️ মেইন মেনুতে ফিরুন', callback_data: 'home' }],
-    ],
-  };
+  const rows = [];
+
+  const row1 = [];
+  if (hasPerm(userId, 'viewStats')) row1.push({ text: '📊 রিপোর্ট', callback_data: 'adm_stats' });
+  if (hasPerm(userId, 'approvePayments')) row1.push({ text: `⏳ পেন্ডিং (${pendingCount})`, callback_data: 'adm_pending' });
+  if (row1.length) rows.push(row1);
+
+  const row2 = [];
+  if (hasPerm(userId, 'manageGroups')) row2.push({ text: '👑 গ্রুপ ম্যানেজ', callback_data: 'adm_groups' });
+  if (hasPerm(userId, 'managePayments')) row2.push({ text: '💳 পেমেন্ট সেটিংস', callback_data: 'adm_payments' });
+  if (row2.length) rows.push(row2);
+
+  if (hasPerm(userId, 'manageTexts')) {
+    rows.push([
+      { text: '🎨 ওয়েলকাম ও টেক্সট', callback_data: 'adm_texts' },
+      { text: '🔗 লিংক ও অটো-পোস্ট', callback_data: 'adm_links' },
+    ]);
+  }
+
+  const row4 = [];
+  if (hasPerm(userId, 'broadcast')) row4.push({ text: '📢 ব্রডকাস্ট', callback_data: 'adm_broadcast' });
+  if (hasPerm(userId, 'manageUsers')) row4.push({ text: '👤 ইউজার ম্যানেজ', callback_data: 'adm_users' });
+  if (row4.length) rows.push(row4);
+
+  if (hasPerm(userId, 'manualGrant')) {
+    rows.push([{ text: '🎁 ম্যানুয়াল প্রিমিয়াম দিন', callback_data: 'adm_mgrant' }]);
+  }
+
+  if (isSuperAdmin(userId)) {
+    rows.push([
+      { text: '👮 ম্যানেজার সেটিংস', callback_data: 'adm_mgrs' },
+      { text: '💾 ব্যাকআপ ও রিস্টোর', callback_data: 'adm_backup' },
+    ]);
+  }
+
+  rows.push([{ text: '⬅️ মেইন মেনুতে ফিরুন', callback_data: 'home' }]);
+  return { inline_keyboard: rows };
 }
 
 async function showAdminHome(chatId, userId, messageId) {
@@ -876,19 +1077,20 @@ async function showAdminHome(chatId, userId, messageId) {
   userStates.delete(String(userId));
   const pending = DB.orders.filter((o) => o.status === 'pending').length;
   const users = Object.keys(DB.users).length;
+  const roleLabel = isSuperAdmin(userId) ? '🛡️ <b>সুপার এডমিন কন্ট্রোল প্যানেল</b>' : '👮 <b>ম্যানেজার কন্ট্রোল প্যানেল</b>';
   const text =
-    `🛡️ <b>এডমিন কন্ট্রোল প্যানেল</b>\n` +
+    `${roleLabel}\n` +
     `━━━━━━━━━━━━━━━━━━━━\n` +
     `👥 মোট ইউজার: <b>${users}</b>\n` +
     `👑 সক্রিয় গ্রুপ: <b>${DB.groups.filter((g) => g.active !== false).length}</b>\n` +
     `⏳ পেন্ডিং পেমেন্ট: <b>${pending}</b>\n` +
     `━━━━━━━━━━━━━━━━━━━━\n` +
-    `👇 এখান থেকে বটের সবকিছু কাস্টমাইজ করুন:`;
-  return sendOrEdit(chatId, messageId, text, adminHomeKeyboard());
+    `👇 এখান থেকে আপনার অনুমোদিত সেটিংস পরিচালনা করুন:`;
+  return sendOrEdit(chatId, messageId, text, adminHomeKeyboard(userId));
 }
 
 async function showAdminStats(chatId, userId, messageId) {
-  if (!isAdmin(userId)) return;
+  if (!hasPerm(userId, 'viewStats')) return;
   const totalUsers = Object.keys(DB.users).length;
   const approved = DB.orders.filter((o) => o.status === 'approved');
   const paid = approved.filter((o) => o.methodId !== 'referral');
@@ -915,7 +1117,7 @@ async function showAdminStats(chatId, userId, messageId) {
 }
 
 async function showAdminPending(chatId, userId, messageId) {
-  if (!isAdmin(userId)) return;
+  if (!hasPerm(userId, 'approvePayments')) return;
   const list = DB.orders.filter((o) => o.status === 'pending');
   if (list.length === 0) {
     return sendOrEdit(
@@ -941,7 +1143,8 @@ async function showAdminPending(chatId, userId, messageId) {
 }
 
 async function sendOrderReviewCard(adminChatId, order) {
-  const curr = order.currency === 'USDT' ? `$${order.amount} USDT` : `${order.amount} BDT`;
+  const curr = order.currency === 'USDT' ? `$${order.amount} USDT` : order.currency === 'REF' ? 'Free (Referral)' : `${order.amount} BDT`;
+  const proofLabel = order.proofType === 'last4' ? 'শেষ ৪ ডিজিট' : 'TrxID';
   const caption =
     `🔔 <b>নতুন পেমেন্ট রিভিউ (#${order.id})</b>\n` +
     `━━━━━━━━━━━━━━━━━━━━\n` +
@@ -950,8 +1153,8 @@ async function sendOrderReviewCard(adminChatId, order) {
     `🆔 User ID: <code>${esc(order.userId)}</code>\n` +
     `👑 গ্রুপ: <b>${esc(order.groupName)}</b>\n` +
     `💳 মাধ্যম: <b>${esc(order.methodName)}</b>\n` +
-    `💰 পরিমাণ: <b>${curr}</b>\n` +
-    `🧾 TrxID: <code>${esc(order.trxId)}</code>\n` +
+    `💰 পরিমাণ: <b>${esc(curr)}</b>\n` +
+    `🧾 ${proofLabel}: <code>${esc(order.trxId)}</code>\n` +
     `📌 স্ট্যাটাস: <b>${order.status.toUpperCase()}</b>\n` +
     `🕒 সময়: ${fmtDate(order.createdAt)}`;
 
@@ -992,7 +1195,7 @@ async function sendOrderReviewCard(adminChatId, order) {
 }
 
 async function showAdminGroups(chatId, userId, messageId) {
-  if (!isAdmin(userId)) return;
+  if (!hasPerm(userId, 'manageGroups')) return;
   userStates.delete(String(userId));
   const rows = DB.groups.map((g) => [
     {
@@ -1012,7 +1215,7 @@ async function showAdminGroups(chatId, userId, messageId) {
 }
 
 async function showAdminGroupEdit(chatId, userId, groupId, messageId) {
-  if (!isAdmin(userId)) return;
+  if (!hasPerm(userId, 'manageGroups')) return;
   const g = DB.groups.find((x) => x.id === groupId);
   if (!g) return showAdminGroups(chatId, userId, messageId);
   const text =
@@ -1050,7 +1253,7 @@ async function showAdminGroupEdit(chatId, userId, groupId, messageId) {
 }
 
 async function showAdminPayments(chatId, userId, messageId) {
-  if (!isAdmin(userId)) return;
+  if (!hasPerm(userId, 'managePayments')) return;
   userStates.delete(String(userId));
   const rows = Object.values(DB.paymentMethods).map((m) => [
     {
@@ -1068,7 +1271,7 @@ async function showAdminPayments(chatId, userId, messageId) {
 }
 
 async function showAdminPaymentEdit(chatId, userId, methodId, messageId) {
-  if (!isAdmin(userId)) return;
+  if (!hasPerm(userId, 'managePayments')) return;
   const m = DB.paymentMethods[methodId];
   if (!m) return showAdminPayments(chatId, userId, messageId);
   const text =
@@ -1091,7 +1294,7 @@ async function showAdminPaymentEdit(chatId, userId, methodId, messageId) {
 }
 
 async function showAdminTexts(chatId, userId, messageId) {
-  if (!isAdmin(userId)) return;
+  if (!hasPerm(userId, 'manageTexts')) return;
   userStates.delete(String(userId));
   const text =
     '🎨 <b>ওয়েলকাম মেসেজ ও টেক্সট কাস্টমাইজ</b>\n' +
@@ -1117,15 +1320,19 @@ async function showAdminTexts(chatId, userId, messageId) {
 }
 
 async function showAdminLinks(chatId, userId, messageId) {
-  if (!isAdmin(userId)) return;
+  if (!hasPerm(userId, 'manageTexts')) return;
   userStates.delete(String(userId));
   const s = DB.settings;
   const rGrp = DB.groups.find((g) => g.id === s.referralRewardGroupId);
   const text =
-    '🔗 <b>লিংক ও রেফারেল সেটিংস</b>\n' +
+    '🔗 <b>লিংক, অটো-পোস্ট ও রেফারেল সেটিংস</b>\n' +
     `━━━━━━━━━━━━━━━━━━━━\n` +
     `⭐ রিভিউ লিংক: <code>${esc(s.reviewLink || '—')}</code>\n` +
     `👀 ডেমো গ্রুপ লিংক: <code>${esc(s.demoLink || '—')}</code>\n` +
+    `📣 রিভিউ চ্যানেল ID (Auto-Post): <code>${esc(s.reviewChannelId || 'সেট করা নেই')}</code>\n` +
+    `🤖 চ্যানেল অটো-পোস্ট: <b>${s.autoPostReviewChannel ? '🟢 চালু' : '⚪ বন্ধ'}</b>\n` +
+    `📢 সেল অটো-ব্রডকাস্ট (বটে): <b>${s.autoBroadcastSale ? '🟢 চালু' : '⚪ বন্ধ'}</b>\n` +
+    `🙈 স্ক্রিনশট স্পয়লার মোড: <b>${s.postScreenshotWithSpoiler ? '🟢 চালু (ব্লারসহ)' : '⚪ বন্ধ (শুধু নিরাপদ টেক্সট কার্ড)'}</b>\n` +
     `📢 Force-Join: <b>${s.forceJoinEnabled ? '🟢 চালু' : '⚪ বন্ধ'}</b> (${esc(s.forceJoinChannel || '—')})\n` +
     `🎁 রেফারেল টার্গেট: <b>${s.referralTarget} জন</b>\n` +
     `👑 রিওয়ার্ড গ্রুপ: <b>${esc(rGrp ? rGrp.name : '—')}</b>\n` +
@@ -1136,6 +1343,12 @@ async function showAdminLinks(chatId, userId, messageId) {
         { text: '⭐ রিভিউ লিংক', callback_data: 'adm_l:review' },
         { text: '👀 ডেমো লিংক', callback_data: 'adm_l:demo' },
       ],
+      [{ text: '📣 রিভিউ চ্যানেল ID সেট', callback_data: 'adm_l:revch' }],
+      [
+        { text: s.autoPostReviewChannel ? '✅ চ্যানেল অটো-পোস্ট: চালু' : '⏸ চ্যানেল অটো-পোস্ট: বন্ধ', callback_data: 'adm_l:autoch' },
+        { text: s.autoBroadcastSale ? '✅ বট অটো-ব্রডকাস্ট: চালু' : '⏸ বট অটো-ব্রডকাস্ট: বন্ধ', callback_data: 'adm_l:autobc' },
+      ],
+      [{ text: s.postScreenshotWithSpoiler ? '🙈 স্পয়লার স্ক্রিনশট: চালু' : '🛡️ শুধু মাস্কড টেক্সট কার্ড: চালু', callback_data: 'adm_l:spoiler' }],
       [
         { text: '📢 Force-Join চ্যানেল', callback_data: 'adm_l:fjoin' },
         { text: s.forceJoinEnabled ? '⏸ Force-Join বন্ধ' : '▶️ Force-Join চালু', callback_data: 'adm_l:fjtog' },
@@ -1149,6 +1362,96 @@ async function showAdminLinks(chatId, userId, messageId) {
     ],
   };
   return sendOrEdit(chatId, messageId, text, kb);
+}
+
+async function showAdminManagers(chatId, userId, messageId) {
+  if (!isSuperAdmin(userId)) return;
+  userStates.delete(String(userId));
+  const list = Object.entries(DB.managers || {});
+  const rows = list.map(([id, m]) => {
+    const enabledCount = MANAGER_PERMS.filter((p) => m.perms && m.perms[p.key]).length;
+    return [{ text: `👮 ${m.name || id} (${enabledCount}/${MANAGER_PERMS.length})`, callback_data: `adm_mgr:${id}` }];
+  });
+  rows.push([{ text: '➕ নতুন ম্যানেজার যোগ করুন', callback_data: 'adm_madd' }]);
+  rows.push([{ text: '⬅️ ব্যাক', callback_data: 'adm' }]);
+
+  const text =
+    `👮 <b>ম্যানেজার সেটিংস (${list.length})</b>\n` +
+    `━━━━━━━━━━━━━━━━━━━━\n` +
+    `ম্যানেজার যোগ করে কে কী করতে পারবে ও পারবে না তা বাটন দিয়ে সেট করুন।`;
+  return sendOrEdit(chatId, messageId, text, { inline_keyboard: rows });
+}
+
+async function showAdminManagerEdit(chatId, userId, mgrId, messageId) {
+  if (!isSuperAdmin(userId)) return;
+  const m = DB.managers && DB.managers[String(mgrId)];
+  if (!m) return showAdminManagers(chatId, userId, messageId);
+  m.perms = m.perms || {};
+  const rows = [];
+  for (let i = 0; i < MANAGER_PERMS.length; i += 2) {
+    const pair = MANAGER_PERMS.slice(i, i + 2).map((p) => ({
+      text: `${m.perms[p.key] ? '✅' : '❌'} ${p.label}`,
+      callback_data: `adm_mp:${p.key}:${mgrId}`,
+    }));
+    rows.push(pair);
+  }
+  rows.push([{ text: '🗑️ ম্যানেজার রিমুভ করুন', callback_data: `adm_mdel:${mgrId}` }]);
+  rows.push([{ text: '⬅️ ম্যানেজার লিস্ট', callback_data: 'adm_mgrs' }]);
+
+  const text =
+    `👮 <b>ম্যানেজার পারমিশন</b>\n` +
+    `━━━━━━━━━━━━━━━━━━━━\n` +
+    `👤 নাম: <b>${esc(m.name || 'Manager')}</b>\n` +
+    `🆔 ID: <code>${esc(mgrId)}</code>\n\n` +
+    `নিচের বাটনে ক্লিক করে অনুমতি চালু (✅) বা বন্ধ (❌) করুন:`;
+  return sendOrEdit(chatId, messageId, text, { inline_keyboard: rows });
+}
+
+async function showGroupWizardStep(chatId, userId, step, messageId) {
+  const st = userStates.get(String(userId));
+  const draft = (st && st.data) || {};
+  const prompts = {
+    adm_gw_name: `➕ <b>নতুন গ্রুপ যোগ (ধাপ ১/৬)</b>\n━━━━━━━━━━━━━━━━━━━━\n✏️ গ্রুপের <b>নাম</b> লিখুন:\n<i>উদাহরণ: 💎 VIP Gold Club</i>`,
+    adm_gw_bdt: `➕ <b>নতুন গ্রুপ যোগ (ধাপ ২/৬)</b>\n━━━━━━━━━━━━━━━━━━━━\nনাম: <b>${esc(draft.name || '')}</b>\n\n💰 <b>BDT দাম</b> লিখুন (শুধু সংখ্যা, যেমন <code>350</code>):`,
+    adm_gw_usd: `➕ <b>নতুন গ্রুপ যোগ (ধাপ ৩/৬)</b>\n━━━━━━━━━━━━━━━━━━━━\nনাম: <b>${esc(draft.name || '')}</b> · ${draft.priceBdt || 0}৳\n\n🟡 <b>USDT দাম</b> লিখুন (শুধু সংখ্যা, যেমন <code>3.5</code>):`,
+    adm_gw_link: `➕ <b>নতুন গ্রুপ যোগ (ধাপ ৪/৬)</b>\n━━━━━━━━━━━━━━━━━━━━\nনাম: <b>${esc(draft.name || '')}</b> · ${draft.priceBdt || 0}৳ / $${draft.priceUsd || 0}\n\n🔗 গ্রুপের <b>আসল ইনভাইট লিংক</b> পাঠান (<code>https://t.me/+...</code>):`,
+    adm_gw_desc: `➕ <b>নতুন গ্রুপ যোগ (ধাপ ৫/৬)</b>\n━━━━━━━━━━━━━━━━━━━━\n📝 গ্রুপের <b>ছোট বিবরণ</b> লিখুন (বা Skip চাপুন):`,
+    adm_gw_chat: `➕ <b>নতুন গ্রুপ যোগ (ধাপ ৬/৬)</b>\n━━━━━━━━━━━━━━━━━━━━\n🆔 ওয়ান-টাইম লিংক ও রিমুভ/আনরিমুভ ফিচারের জন্য গ্রুপের <b>Chat ID</b> দিন (যেমন <code>-1001234567890</code> — বটকে এডমিন রাখুন)।\n\n<i>না চাইলে নিচে Skip & Save চাপুন।</i>`,
+  };
+  const rows = [];
+  if (step === 'adm_gw_bdt' || step === 'adm_gw_usd' || step === 'adm_gw_desc') {
+    rows.push([{ text: '⏭️ স্কিপ করুন', callback_data: 'adm_gw_skip' }]);
+  } else if (step === 'adm_gw_chat') {
+    rows.push([{ text: '✅ স্কিপ করে সেভ করুন', callback_data: 'adm_gw_skip' }]);
+  }
+  rows.push([{ text: '❌ বাতিল', callback_data: 'adm_gw_cancel' }]);
+  return sendOrEdit(chatId, messageId, prompts[step] || '...', { inline_keyboard: rows });
+}
+
+async function finalizeGroupWizard(chatId, userId, messageId) {
+  const st = userStates.get(String(userId));
+  if (!st || !st.data) return showAdminGroups(chatId, userId, messageId);
+  const d = st.data;
+  const g = {
+    id: 'g' + Date.now().toString(36),
+    name: String(d.name || 'VIP Group').trim(),
+    priceBdt: Number(d.priceBdt) || 0,
+    priceUsd: Number(d.priceUsd) || 0,
+    inviteLink: safeUrl(d.inviteLink) || '',
+    chatId: String(d.chatId || '').trim(),
+    descBn: String(d.desc || '').trim() || 'এক্সক্লুসিভ প্রিমিয়াম গ্রুপ অ্যাক্সেস',
+    descEn: String(d.desc || '').trim() || 'Exclusive premium group access',
+    active: true,
+  };
+  DB.groups.push(g);
+  scheduleSave();
+  userStates.delete(String(userId));
+  await tgCall('sendMessage', {
+    chat_id: chatId,
+    text: `✅ নতুন গ্রুপ <b>${esc(g.name)}</b> সফলভাবে যোগ করা হয়েছে!`,
+    parse_mode: 'HTML',
+  }).catch(() => {});
+  return showAdminGroupEdit(chatId, userId, g.id, null);
 }
 
 /* =========================================================
@@ -1215,6 +1518,7 @@ async function handleCallback(cb) {
       order.approvedAt = Date.now();
       DB.orders.push(order);
       scheduleSave();
+      announceSale(order).catch(() => {});
 
       const isEn = user.lang === 'en';
       return sendOrEdit(
@@ -1234,7 +1538,7 @@ async function handleCallback(cb) {
 
     DB.orders.push(order);
     scheduleSave();
-    for (const admId of ADMIN_IDS) {
+    for (const admId of getStaffIds('approvePayments')) {
       await sendOrderReviewCard(admId, order).catch(() => {});
     }
     return sendOrEdit(
@@ -1277,8 +1581,8 @@ async function handleCallback(cb) {
       `━━━━━━━━━━━━━━━━━━━━\n` +
       `👑 ${esc(group.name)} · ${method.emoji} ${esc(isEn ? method.nameEn : method.nameBn)}\n\n` +
       (isEn
-        ? '1️⃣ First, send your <b>Payment Screenshot (Photo)</b>.\n<i>(Or send photo with TrxID as the caption!)</i>'
-        : '১️⃣ প্রথমে আপনার পেমেন্টের <b>স্ক্রিনশট (ছবি)</b> পাঠান।\n<i>(চাইলে ছবির ক্যাপশনেই TrxID লিখে একসাথে পাঠাতে পারেন!)</i>');
+        ? '1️⃣ First, send your <b>Payment Screenshot (Photo)</b>.\n2️⃣ Then send your <b>TrxID</b> or the <b>last 4 digits</b> of the sender number.\n<i>(Or include TrxID / last 4 digits directly in the photo caption!)</i>'
+        : '১️⃣ প্রথমে আপনার পেমেন্টের <b>স্ক্রিনশট (ছবি)</b> পাঠান।\n২️⃣ এরপর <b>TrxID</b> অথবা যে নাম্বার থেকে টাকা দিয়েছেন তার <b>শেষ ৪ ডিজিট</b> লিখুন।\n<i>(চাইলে স্ক্রিনশটের ক্যাপশনেই লিখে একসাথে পাঠাতে পারেন!)</i>');
     return sendOrEdit(chatId, msgId, text, {
       inline_keyboard: [[{ text: isEn ? '⬅️ Back / Cancel' : '⬅️ ব্যাক / বাতিল', callback_data: `pay:${gid}:${mid}` }]],
     });
@@ -1370,20 +1674,86 @@ async function handleCallback(cb) {
   }
 
   if (data === 'adm') return showAdminHome(chatId, userId, msgId);
-  if (data === 'adm_stats') return showAdminStats(chatId, userId, msgId);
-  if (data === 'adm_pending') return showAdminPending(chatId, userId, msgId);
-  if (data === 'adm_groups') return showAdminGroups(chatId, userId, msgId);
-  if (data === 'adm_payments') return showAdminPayments(chatId, userId, msgId);
-  if (data === 'adm_texts') return showAdminTexts(chatId, userId, msgId);
-  if (data === 'adm_links') return showAdminLinks(chatId, userId, msgId);
 
+  // Permission helper for inline callbacks
+  const deny = (msgText) =>
+    tgCall('sendMessage', { chat_id: chatId, text: msgText || '🚫 এই অপশনের অনুমতি আপনার নেই।' });
+
+  if (data === 'adm_stats') {
+    if (!hasPerm(userId, 'viewStats')) return deny();
+    return showAdminStats(chatId, userId, msgId);
+  }
+  if (data === 'adm_pending') {
+    if (!hasPerm(userId, 'approvePayments')) return deny();
+    return showAdminPending(chatId, userId, msgId);
+  }
+  if (data === 'adm_groups') {
+    if (!hasPerm(userId, 'manageGroups')) return deny();
+    return showAdminGroups(chatId, userId, msgId);
+  }
+  if (data === 'adm_payments') {
+    if (!hasPerm(userId, 'managePayments')) return deny();
+    return showAdminPayments(chatId, userId, msgId);
+  }
+  if (data === 'adm_texts') {
+    if (!hasPerm(userId, 'manageTexts')) return deny();
+    return showAdminTexts(chatId, userId, msgId);
+  }
+  if (data === 'adm_links') {
+    if (!hasPerm(userId, 'manageTexts')) return deny();
+    return showAdminLinks(chatId, userId, msgId);
+  }
+
+  /* --- MANAGER SETTINGS (SUPER ADMIN ONLY) --- */
+  if (data === 'adm_mgrs') {
+    if (!isSuperAdmin(userId)) return deny('🚫 শুধু সুপার এডমিন ম্যানেজার পরিচালনা করতে পারবেন।');
+    return showAdminManagers(chatId, userId, msgId);
+  }
+  if (data === 'adm_madd') {
+    if (!isSuperAdmin(userId)) return deny('🚫 শুধু সুপার এডমিন ম্যানেজার যোগ করতে পারবেন।');
+    userStates.set(userId, { step: 'adm_add_mgr', data: {} });
+    return sendOrEdit(
+      chatId,
+      msgId,
+      '➕ <b>নতুন ম্যানেজার যোগ করুন</b>\n━━━━━━━━━━━━━━━━━━━━\nযাকে ম্যানেজার বানাতে চান তার numeric <b>User ID</b> লিখুন অথবা তার <b>যেকোনো একটি মেসেজ ফরোয়ার্ড</b> করে এখানে পাঠান:',
+      { inline_keyboard: [[{ text: '⬅️ ব্যাক', callback_data: 'adm_mgrs' }]] }
+    );
+  }
+  if (data.startsWith('adm_mgr:')) {
+    if (!isSuperAdmin(userId)) return deny();
+    return showAdminManagerEdit(chatId, userId, data.slice(8), msgId);
+  }
+  if (data.startsWith('adm_mp:')) {
+    if (!isSuperAdmin(userId)) return deny();
+    const [, permKey, mgrId] = data.split(':');
+    const mgr = DB.managers && DB.managers[String(mgrId)];
+    if (mgr && MANAGER_PERMS.some((p) => p.key === permKey)) {
+      mgr.perms = mgr.perms || {};
+      mgr.perms[permKey] = !mgr.perms[permKey];
+      scheduleSave();
+    }
+    return showAdminManagerEdit(chatId, userId, mgrId, msgId);
+  }
+  if (data.startsWith('adm_mdel:')) {
+    if (!isSuperAdmin(userId)) return deny();
+    const mgrId = data.slice(9);
+    if (DB.managers && DB.managers[mgrId]) {
+      delete DB.managers[mgrId];
+      scheduleSave();
+    }
+    return showAdminManagers(chatId, userId, msgId);
+  }
+
+  /* --- ORDERS & PAYMENT APPROVAL --- */
   if (data.startsWith('adm_ord:')) {
+    if (!hasPerm(userId, 'approvePayments')) return deny();
     const order = DB.orders.find((o) => String(o.id) === data.slice(8));
     if (!order) return showAdminPending(chatId, userId, msgId);
     return sendOrderReviewCard(chatId, order);
   }
 
   if (data.startsWith('adm_ok:')) {
+    if (!hasPerm(userId, 'approvePayments')) return deny();
     const orderId = data.slice(7);
     const order = DB.orders.find((o) => String(o.id) === orderId);
     if (!order) return tgCall('sendMessage', { chat_id: chatId, text: '❌ অর্ডার পাওয়া যায়নি।' });
@@ -1395,6 +1765,7 @@ async function handleCallback(cb) {
     order.status = 'approved';
     order.approvedAt = Date.now();
     order.deliveredLink = link;
+    order.removed = false;
     scheduleSave();
 
     const buyerLang = getLang(order.userId);
@@ -1413,14 +1784,18 @@ async function handleCallback(cb) {
       },
     }).catch(() => {});
 
+    // Auto-post to review channel & auto-broadcast to bot users (buyer PII masked!)
+    announceSale(order).catch(() => {});
+
     return tgCall('sendMessage', {
       chat_id: chatId,
-      text: `✅ অর্ডার <b>#${order.id}</b> সফলভাবে অ্যাপ্রুভ করা হয়েছে এবং ইউজারকে লিংক পাঠানো হয়েছে!`,
+      text: `✅ অর্ডার <b>#${order.id}</b> সফলভাবে অ্যাপ্রুভ করা হয়েছে, ইউজারকে লিংক পাঠানো হয়েছে এবং অটো-পোস্ট চালু করা হয়েছে!`,
       parse_mode: 'HTML',
     });
   }
 
   if (data.startsWith('adm_no:')) {
+    if (!hasPerm(userId, 'approvePayments')) return deny();
     const orderId = data.slice(7);
     const order = DB.orders.find((o) => String(o.id) === orderId);
     if (!order || order.status !== 'pending') {
@@ -1441,12 +1816,16 @@ async function handleCallback(cb) {
   }
 
   if (data.startsWith('adm_skipno:')) {
+    if (!hasPerm(userId, 'approvePayments')) return deny();
     const orderId = data.slice(11);
     userStates.delete(userId);
     return finalizeReject(chatId, orderId, 'পেমেন্ট তথ্য / TrxID যাচাই করা যায়নি।');
   }
 
   if (data.startsWith('adm_msg:')) {
+    if (!hasPerm(userId, 'approvePayments') && !hasPerm(userId, 'supportReply') && !hasPerm(userId, 'manageUsers')) {
+      return deny();
+    }
     const orderId = data.slice(8);
     const order = DB.orders.find((o) => String(o.id) === orderId);
     if (!order) return;
@@ -1459,30 +1838,60 @@ async function handleCallback(cb) {
     });
   }
 
+  /* --- INLINE GROUP ADD WIZARD & GROUP MANAGEMENT --- */
   if (data === 'adm_gadd') {
-    userStates.set(userId, { step: 'adm_add_group', data: {} });
-    return sendOrEdit(
-      chatId,
-      msgId,
-      '➕ <b>নতুন গ্রুপ যোগ করুন</b>\n━━━━━━━━━━━━━━━━━━━━\nনিচের ফরম্যাটে পাঠান (প্রতিটি লাইনে একটি করে):\n\n' +
-        '<code>গ্রুপের নাম\nBDT দাম\nUSDT দাম\nইনভাইট লিংক\nগ্রুপ বিবরণ</code>\n\n' +
-        'উদাহরণ:\n<code>💎 VIP Gold Club\n350\n3.5\nhttps://t.me/+xxxx\nপ্রতিদিন নতুন এক্সক্লুসিভ ভিডিও</code>',
-      { inline_keyboard: [[{ text: '⬅️ ব্যাক', callback_data: 'adm_groups' }]] }
-    );
+    if (!hasPerm(userId, 'manageGroups')) return deny();
+    userStates.set(userId, { step: 'adm_gw_name', data: {} });
+    return showGroupWizardStep(chatId, userId, 'adm_gw_name', msgId);
+  }
+  if (data === 'adm_gw_cancel') {
+    userStates.delete(userId);
+    return showAdminGroups(chatId, userId, msgId);
+  }
+  if (data === 'adm_gw_skip') {
+    if (!hasPerm(userId, 'manageGroups')) return deny();
+    const st = userStates.get(userId);
+    if (!st) return showAdminGroups(chatId, userId, msgId);
+    if (st.step === 'adm_gw_bdt') {
+      st.data.priceBdt = 0;
+      st.step = 'adm_gw_usd';
+      return showGroupWizardStep(chatId, userId, 'adm_gw_usd', msgId);
+    }
+    if (st.step === 'adm_gw_usd') {
+      st.data.priceUsd = 0;
+      st.step = 'adm_gw_link';
+      return showGroupWizardStep(chatId, userId, 'adm_gw_link', msgId);
+    }
+    if (st.step === 'adm_gw_desc') {
+      st.data.desc = '';
+      st.step = 'adm_gw_chat';
+      return showGroupWizardStep(chatId, userId, 'adm_gw_chat', msgId);
+    }
+    if (st.step === 'adm_gw_chat') {
+      st.data.chatId = '';
+      return finalizeGroupWizard(chatId, userId, msgId);
+    }
+    return showAdminGroups(chatId, userId, msgId);
   }
 
-  if (data.startsWith('adm_g:')) return showAdminGroupEdit(chatId, userId, data.slice(6), msgId);
+  if (data.startsWith('adm_g:')) {
+    if (!hasPerm(userId, 'manageGroups')) return deny();
+    return showAdminGroupEdit(chatId, userId, data.slice(6), msgId);
+  }
   if (data.startsWith('adm_gtog:')) {
+    if (!hasPerm(userId, 'manageGroups')) return deny();
     const g = DB.groups.find((x) => x.id === data.slice(9));
     if (g) { g.active = g.active === false; scheduleSave(); }
     return showAdminGroupEdit(chatId, userId, data.slice(9), msgId);
   }
   if (data.startsWith('adm_gdel:')) {
+    if (!hasPerm(userId, 'manageGroups')) return deny();
     DB.groups = DB.groups.filter((x) => x.id !== data.slice(9));
     scheduleSave();
     return showAdminGroups(chatId, userId, msgId);
   }
   if (data.startsWith('adm_ge:')) {
+    if (!hasPerm(userId, 'manageGroups')) return deny();
     const [, field, gid] = data.split(':');
     userStates.set(userId, { step: 'adm_edit_group', data: { field, groupId: gid } });
     const labels = {
@@ -1498,13 +1907,19 @@ async function handleCallback(cb) {
     });
   }
 
-  if (data.startsWith('adm_p:')) return showAdminPaymentEdit(chatId, userId, data.slice(6), msgId);
+  /* --- PAYMENT SETTINGS --- */
+  if (data.startsWith('adm_p:')) {
+    if (!hasPerm(userId, 'managePayments')) return deny();
+    return showAdminPaymentEdit(chatId, userId, data.slice(6), msgId);
+  }
   if (data.startsWith('adm_ptog:')) {
+    if (!hasPerm(userId, 'managePayments')) return deny();
     const m = DB.paymentMethods[data.slice(9)];
     if (m) { m.enabled = !m.enabled; scheduleSave(); }
     return showAdminPaymentEdit(chatId, userId, data.slice(9), msgId);
   }
   if (data.startsWith('adm_pn:')) {
+    if (!hasPerm(userId, 'managePayments')) return deny();
     const mid = data.slice(7);
     userStates.set(userId, { step: 'adm_pay_num', data: { methodId: mid } });
     return sendOrEdit(chatId, msgId, `✏️ <b>${mid.toUpperCase()}</b>-এর নতুন পার্সোনাল নাম্বার / Pay ID লিখুন:`, {
@@ -1512,6 +1927,7 @@ async function handleCallback(cb) {
     });
   }
   if (data.startsWith('adm_pi:')) {
+    if (!hasPerm(userId, 'managePayments')) return deny();
     const mid = data.slice(7);
     userStates.set(userId, { step: 'adm_pay_instr', data: { methodId: mid } });
     return sendOrEdit(chatId, msgId, `📝 <b>${mid.toUpperCase()}</b>-এর নতুন পেমেন্ট নির্দেশনা লিখুন:`, {
@@ -1519,7 +1935,9 @@ async function handleCallback(cb) {
     });
   }
 
+  /* --- TEXTS & LINKS & AUTO-POST SETTINGS --- */
   if (data.startsWith('adm_t:')) {
+    if (!hasPerm(userId, 'manageTexts')) return deny();
     const field = data.slice(6);
     userStates.set(userId, { step: 'adm_edit_text', data: { field } });
     const labels = {
@@ -1536,6 +1954,7 @@ async function handleCallback(cb) {
   }
 
   if (data.startsWith('adm_l:')) {
+    if (!hasPerm(userId, 'manageTexts')) return deny();
     const field = data.slice(6);
     if (field === 'fjtog') {
       DB.settings.forceJoinEnabled = !DB.settings.forceJoinEnabled;
@@ -1547,6 +1966,21 @@ async function handleCallback(cb) {
       scheduleSave();
       return showAdminLinks(chatId, userId, msgId);
     }
+    if (field === 'autoch') {
+      DB.settings.autoPostReviewChannel = !DB.settings.autoPostReviewChannel;
+      scheduleSave();
+      return showAdminLinks(chatId, userId, msgId);
+    }
+    if (field === 'autobc') {
+      DB.settings.autoBroadcastSale = !DB.settings.autoBroadcastSale;
+      scheduleSave();
+      return showAdminLinks(chatId, userId, msgId);
+    }
+    if (field === 'spoiler') {
+      DB.settings.postScreenshotWithSpoiler = !DB.settings.postScreenshotWithSpoiler;
+      scheduleSave();
+      return showAdminLinks(chatId, userId, msgId);
+    }
     if (field === 'rgrp') {
       const rows = DB.groups.map((g) => [{ text: g.name, callback_data: `adm_rgsel:${g.id}` }]);
       rows.push([{ text: '⬅️ ব্যাক', callback_data: 'adm_links' }]);
@@ -1554,8 +1988,9 @@ async function handleCallback(cb) {
     }
     userStates.set(userId, { step: 'adm_edit_link', data: { field } });
     const labels = {
-      review: 'কাস্টমার রিভিউ চ্যানেল/পোস্ট লিংক লিখুন',
-      demo: 'ডেমো গ্রুপ লিংক লিখুন',
+      review: 'কাস্টমার রিভিউ চ্যানেল/গ্রুপ লিংক লিখুন (https://t.me/...)',
+      demo: 'ডেমো গ্রুপ লিংক লিখুন (https://t.me/...)',
+      revch: 'অটো-পোস্ট রিভিউ চ্যানেলের @username অথবা Chat ID লিখুন (যেমন @myreviews বা -1001234567890)। বটকে চ্যানেলে এডমিন রাখুন। মুছতে clear লিখুন:',
       fjoin: 'Force-Join চ্যানেল ইউজারনেম লিখুন (যেমন @mychannel)',
       rtarget: 'কতজন রেফার করলে ফ্রি গ্রুপ পাবে? (শুধু সংখ্যা)',
     };
@@ -1564,46 +1999,264 @@ async function handleCallback(cb) {
     });
   }
   if (data.startsWith('adm_rgsel:')) {
+    if (!hasPerm(userId, 'manageTexts')) return deny();
     DB.settings.referralRewardGroupId = data.slice(10);
     scheduleSave();
     return showAdminLinks(chatId, userId, msgId);
   }
 
+  /* --- SEGMENTED FAST BROADCAST --- */
   if (data === 'adm_broadcast') {
-    userStates.set(userId, { step: 'adm_broadcast', data: {} });
+    if (!hasPerm(userId, 'broadcast')) return deny();
+    userStates.delete(userId);
+    const allCount = Object.keys(DB.users).filter((id) => !DB.users[id].banned).length;
+    const premCount = Object.keys(DB.users).filter((id) => !DB.users[id].banned && isPremiumUser(id)).length;
+    const freeCount = allCount - premCount;
     return sendOrEdit(
       chatId,
       msgId,
-      '📢 <b>সব ইউজারকে ব্রডকাস্ট পাঠান</b>\n━━━━━━━━━━━━━━━━━━━━\nআপনার মেসেজ বা ছবি (ক্যাপশনসহ) পাঠান:',
-      { inline_keyboard: [[{ text: '⬅️ ব্যাক', callback_data: 'adm' }]] }
+      '📢 <b>ফাস্ট ব্রডকাস্ট — অডিয়েন্স সিলেক্ট করুন</b>\n━━━━━━━━━━━━━━━━━━━━\n' +
+        `👥 সকল ইউজার: <b>${allCount}</b>\n` +
+        `🆓 সাধারণ ইউজার (ফ্রি): <b>${freeCount}</b>\n` +
+        `👑 প্রিমিয়াম ইউজার: <b>${premCount}</b>\n\n` +
+        'যাদের কাছে মেসেজ পাঠাতে চান সিলেক্ট করুন:',
+      {
+        inline_keyboard: [
+          [{ text: `👥 সকল ইউজার (${allCount})`, callback_data: 'adm_bc:all' }],
+          [
+            { text: `🆓 সাধারণ ইউজার (${freeCount})`, callback_data: 'adm_bc:free' },
+            { text: `👑 প্রিমিয়াম (${premCount})`, callback_data: 'adm_bc:prem' },
+          ],
+          [{ text: '⬅️ ব্যাক', callback_data: 'adm' }],
+        ],
+      }
+    );
+  }
+  if (data.startsWith('adm_bc:')) {
+    if (!hasPerm(userId, 'broadcast')) return deny();
+    const audience = data.slice(7);
+    const labels = {
+      all: '👥 সকল ইউজার',
+      free: '🆓 সাধারণ ইউজার (ফ্রি)',
+      prem: '👑 প্রিমিয়াম ইউজার',
+    };
+    userStates.set(userId, { step: 'adm_broadcast', data: { audience } });
+    return sendOrEdit(
+      chatId,
+      msgId,
+      `📢 <b>ব্রডকাস্ট (${labels[audience] || labels.all})</b>\n━━━━━━━━━━━━━━━━━━━━\nআপনার মেসেজ বা ছবি (ক্যাপশনসহ) পাঠান — ফাস্ট ব্যাচে সবার কাছে চলে যাবে!`,
+      { inline_keyboard: [[{ text: '⬅️ ব্যাক', callback_data: 'adm_broadcast' }]] }
     );
   }
 
+  /* --- MANUAL PREMIUM GRANT & REMOVE/UNREMOVE --- */
+  if (data === 'adm_mgrant') {
+    if (!hasPerm(userId, 'manualGrant')) return deny();
+    userStates.set(userId, { step: 'adm_mgrant_user', data: {} });
+    return sendOrEdit(
+      chatId,
+      msgId,
+      '🎁 <b>ম্যানুয়াল প্রিমিয়াম গ্রুপ দিন</b>\n━━━━━━━━━━━━━━━━━━━━\nযাকে প্রিমিয়াম দিতে চান তার numeric <b>User ID</b> লিখুন অথবা তার <b>যেকোনো একটি মেসেজ ফরোয়ার্ড</b> করে এখানে পাঠান:',
+      { inline_keyboard: [[{ text: '⬅️ ব্যাক', callback_data: 'adm' }]] }
+    );
+  }
+  if (data.startsWith('adm_ug:')) {
+    if (!hasPerm(userId, 'manualGrant')) return deny();
+    const targetUid = data.slice(7);
+    return showManualGrantGroupPick(chatId, userId, targetUid, msgId);
+  }
+  if (data.startsWith('adm_mgrant_pick:')) {
+    if (!hasPerm(userId, 'manualGrant')) return deny();
+    const targetUid = data.slice(16);
+    return showManualGrantGroupPick(chatId, userId, targetUid, msgId);
+  }
+  if (data.startsWith('adm_mgrant_do:')) {
+    if (!hasPerm(userId, 'manualGrant')) return deny();
+    const [, targetUid, gid] = data.split(':');
+    const group = DB.groups.find((g) => g.id === gid);
+    if (!group) return showAdminHome(chatId, userId, msgId);
+    const u = DB.users[targetUid] || {
+      id: String(targetUid),
+      name: `User ${targetUid}`,
+      username: '',
+      lang: 'bn',
+      referrals: 0,
+      refBalance: 0,
+      referredBy: '',
+      refCredited: false,
+      banned: false,
+      joinedAt: Date.now(),
+    };
+    DB.users[targetUid] = u;
+
+    const link = await generateInviteLink(group);
+    const order = {
+      id: DB.orderSeq++,
+      userId: String(targetUid),
+      userName: u.name,
+      username: u.username || '',
+      groupId: group.id,
+      groupName: group.name,
+      methodId: 'manual',
+      methodName: 'Admin Manual Grant',
+      amount: 0,
+      currency: 'BDT',
+      trxId: `MAN-${Date.now().toString(36).toUpperCase()}`,
+      proofType: 'manual',
+      screenshotFileId: '',
+      status: 'approved',
+      removed: false,
+      deliveredLink: link,
+      rejectReason: '',
+      createdAt: Date.now(),
+      approvedAt: Date.now(),
+    };
+    DB.orders.push(order);
+    scheduleSave();
+
+    let delivered = true;
+    const buyerLang = u.lang || 'bn';
+    try {
+      await tgCall('sendMessage', {
+        chat_id: targetUid,
+        text:
+          buyerLang === 'en'
+            ? `🎉 <b>VIP Access Granted! (#${order.id})</b>\n━━━━━━━━━━━━━━━━━━━━\n👑 Group: <b>${esc(group.name)}</b>\n✅ Admin has manually given you premium access! Tap below to join:`
+            : `🎉 <b>অভিনন্দন! আপনাকে প্রিমিয়াম অ্যাক্সেস দেওয়া হয়েছে! (#${order.id})</b>\n━━━━━━━━━━━━━━━━━━━━\n👑 গ্রুপ: <b>${esc(group.name)}</b>\n✅ এডমিন ম্যানুয়ালি আপনার অ্যাক্সেস চালু করেছেন। নিচের বাটনে ক্লিক করে জয়েন করুন:`,
+        parse_mode: 'HTML',
+        reply_markup: {
+          inline_keyboard: [
+            ...(link ? [[{ text: buyerLang === 'en' ? '🚀 Join Premium Group' : '🚀 প্রিমিয়াম গ্রুপে জয়েন করুন', url: link }]] : []),
+            [{ text: buyerLang === 'en' ? '🛍 My Purchases' : '🛍 আমার কেনাকাটা', callback_data: 'my_purchases' }],
+          ],
+        },
+      });
+    } catch (_) {
+      delivered = false;
+    }
+
+    announceSale(order).catch(() => {});
+
+    return sendOrEdit(
+      chatId,
+      msgId,
+      `✅ <b>${esc(u.name)}</b> (<code>${esc(targetUid)}</code>)-কে <b>${esc(group.name)}</b> সফলভাবে দেওয়া হয়েছে!\n` +
+        (delivered
+          ? '📩 ইউজারকে ইনভাইট লিংক পাঠানো হয়েছে।'
+          : `⚠️ ইউজার বটটি /start না করায় মেসেজ যায়নি। লিংক:\n<code>${esc(link || '—')}</code>`),
+      {
+        inline_keyboard: [
+          [{ text: '👤 ইউজার প্রোফাইল দেখুন', callback_data: `adm_u_view:${targetUid}` }],
+          [{ text: '⬅️ এডমিন হোম', callback_data: 'adm' }],
+        ],
+      }
+    );
+  }
+
+  if (data.startsWith('adm_rm:')) {
+    if (!hasPerm(userId, 'manualGrant')) return deny();
+    const order = DB.orders.find((o) => String(o.id) === data.slice(7));
+    if (!order) return showAdminHome(chatId, userId, msgId);
+    const group = DB.groups.find((g) => g.id === order.groupId);
+    let kicked = false;
+    let note = '';
+    if (group && group.chatId) {
+      try {
+        await tgCall('banChatMember', { chat_id: group.chatId, user_id: Number(order.userId) });
+        kicked = true;
+      } catch (err) {
+        note = `\n⚠️ চ্যানেল থেকে রিমুভ এরর: ${esc(err.message)} (বটকে Ban Users পারমিশনসহ এডমিন রাখুন)`;
+      }
+    } else {
+      note = '\nℹ️ গ্রুপের Chat ID সেট করা নেই — শুধু বটের রেকর্ড থেকে রিমুভড মার্ক করা হয়েছে।';
+    }
+    order.removed = true;
+    order.removedAt = Date.now();
+    scheduleSave();
+
+    await tgCall('sendMessage', {
+      chat_id: order.userId,
+      text: `🚫 আপনার <b>${esc(order.groupName)}</b> প্রিমিয়াম অ্যাক্সেস এডমিন কর্তৃক স্থগিত/রিমুভ করা হয়েছে। প্রয়োজনে সাহায্য বাটনে যোগাযোগ করুন।`,
+      parse_mode: 'HTML',
+    }).catch(() => {});
+
+    await tgCall('sendMessage', {
+      chat_id: chatId,
+      text: `🚫 ইউজার <code>${esc(order.userId)}</code>-কে <b>${esc(order.groupName)}</b> থেকে ${kicked ? 'রিমুভ (ব্যান)' : 'রিমুভড মার্ক'} করা হয়েছে।${note}`,
+      parse_mode: 'HTML',
+    }).catch(() => {});
+    return showAdminUserCard(chatId, order.userId, null, userId);
+  }
+
+  if (data.startsWith('adm_unrm:')) {
+    if (!hasPerm(userId, 'manualGrant')) return deny();
+    const order = DB.orders.find((o) => String(o.id) === data.slice(9));
+    if (!order) return showAdminHome(chatId, userId, msgId);
+    const group = DB.groups.find((g) => g.id === order.groupId);
+    let unbanned = false;
+    if (group && group.chatId) {
+      try {
+        await tgCall('unbanChatMember', { chat_id: group.chatId, user_id: Number(order.userId), only_if_banned: true });
+        unbanned = true;
+      } catch (_) {}
+    }
+    const freshLink = await generateInviteLink(group);
+    order.removed = false;
+    order.deliveredLink = freshLink || order.deliveredLink;
+    scheduleSave();
+
+    await tgCall('sendMessage', {
+      chat_id: order.userId,
+      text: `✅ <b>অভিনন্দন! আপনার প্রিমিয়াম অ্যাক্সেস পুনরায় চালু হয়েছে!</b>\n👑 গ্রুপ: <b>${esc(order.groupName)}</b>`,
+      parse_mode: 'HTML',
+      reply_markup: freshLink
+        ? { inline_keyboard: [[{ text: '🚀 পুনরায় জয়েন করুন', url: freshLink }]] }
+        : undefined,
+    }).catch(() => {});
+
+    await tgCall('sendMessage', {
+      chat_id: chatId,
+      text: `✅ ইউজার <code>${esc(order.userId)}</code>-কে <b>${esc(order.groupName)}</b>-এ ${unbanned ? 'আনব্যান করে' : ''} নতুন ইনভাইট লিংকসহ আনরিমুভ করা হয়েছে!`,
+      parse_mode: 'HTML',
+    }).catch(() => {});
+    return showAdminUserCard(chatId, order.userId, null, userId);
+  }
+
+  /* --- USER MANAGEMENT --- */
   if (data === 'adm_users') {
+    if (!hasPerm(userId, 'manageUsers') && !hasPerm(userId, 'manualGrant')) return deny();
     userStates.set(userId, { step: 'adm_user_lookup', data: {} });
     return sendOrEdit(
       chatId,
       msgId,
-      `👤 <b>ইউজার ম্যানেজমেন্ট</b>\nমোট ইউজার: <b>${Object.keys(DB.users).length}</b>\n\nখুঁজতে ইউজারের numeric <b>User ID</b> লিখুন:`,
+      `👤 <b>ইউজার ম্যানেজমেন্ট</b>\nমোট ইউজার: <b>${Object.keys(DB.users).length}</b>\n\nখুঁজতে ইউজারের numeric <b>User ID</b> লিখুন অথবা তার <b>যেকোনো মেসেজ ফরোয়ার্ড</b> করুন:`,
       { inline_keyboard: [[{ text: '⬅️ ব্যাক', callback_data: 'adm' }]] }
     );
   }
+  if (data.startsWith('adm_u_view:')) {
+    if (!hasPerm(userId, 'manageUsers') && !hasPerm(userId, 'manualGrant')) return deny();
+    return showAdminUserCard(chatId, data.slice(11), msgId, userId);
+  }
   if (data.startsWith('adm_u_add:')) {
+    if (!hasPerm(userId, 'manageUsers')) return deny();
     const target = DB.users[data.slice(10)];
     if (target) { target.refBalance = (target.refBalance || 0) + 1; target.referrals = (target.referrals || 0) + 1; scheduleSave(); }
-    return showAdminUserCard(chatId, data.slice(10), msgId);
+    return showAdminUserCard(chatId, data.slice(10), msgId, userId);
   }
   if (data.startsWith('adm_u_sub:')) {
+    if (!hasPerm(userId, 'manageUsers')) return deny();
     const target = DB.users[data.slice(10)];
     if (target) { target.refBalance = Math.max(0, (target.refBalance || 0) - 1); scheduleSave(); }
-    return showAdminUserCard(chatId, data.slice(10), msgId);
+    return showAdminUserCard(chatId, data.slice(10), msgId, userId);
   }
   if (data.startsWith('adm_u_ban:')) {
+    if (!hasPerm(userId, 'manageUsers')) return deny();
     const target = DB.users[data.slice(10)];
-    if (target && !isAdmin(target.id)) { target.banned = !target.banned; scheduleSave(); }
-    return showAdminUserCard(chatId, data.slice(10), msgId);
+    if (target && !isSuperAdmin(target.id)) { target.banned = !target.banned; scheduleSave(); }
+    return showAdminUserCard(chatId, data.slice(10), msgId, userId);
   }
   if (data.startsWith('adm_u_msg:')) {
+    if (!hasPerm(userId, 'supportReply') && !hasPerm(userId, 'manageUsers')) return deny();
     const tid = data.slice(10);
     userStates.set(userId, { step: 'adm_msg_user', data: { targetUserId: tid } });
     return tgCall('sendMessage', {
@@ -1614,7 +2267,9 @@ async function handleCallback(cb) {
     });
   }
 
+  /* --- BACKUP & RESTORE (SUPER ADMIN ONLY) --- */
   if (data === 'adm_backup') {
+    if (!isSuperAdmin(userId)) return deny('🚫 শুধু সুপার এডমিন ব্যাকআপ নিতে পারবেন।');
     return sendOrEdit(
       chatId,
       msgId,
@@ -1629,6 +2284,7 @@ async function handleCallback(cb) {
     );
   }
   if (data === 'adm_export') {
+    if (!isSuperAdmin(userId)) return deny();
     persistNow();
     const boundary = '----BotBackup' + Date.now();
     const content = JSON.stringify(DB, null, 2);
@@ -1646,11 +2302,28 @@ async function handleCallback(cb) {
     return;
   }
   if (data === 'adm_import') {
+    if (!isSuperAdmin(userId)) return deny();
     userStates.set(userId, { step: 'adm_import_backup', data: {} });
     return sendOrEdit(chatId, msgId, '📥 আগে সেভ করা <b>bot-db-backup.json</b> ফাইলটি এখন আপলোড করুন:', {
       inline_keyboard: [[{ text: '⬅️ ব্যাক', callback_data: 'adm_backup' }]],
     });
   }
+}
+
+async function showManualGrantGroupPick(chatId, actorId, targetUid, messageId) {
+  if (!hasPerm(actorId, 'manualGrant')) return;
+  const u = DB.users[String(targetUid)];
+  const rows = DB.groups.map((g) => [
+    { text: `👑 ${g.name}`, callback_data: `adm_mgrant_do:${targetUid}:${g.id}` },
+  ]);
+  rows.push([{ text: '⬅️ ব্যাক', callback_data: 'adm' }]);
+  const text =
+    `🎁 <b>গ্রুপ সিলেক্ট করুন</b>\n` +
+    `━━━━━━━━━━━━━━━━━━━━\n` +
+    `👤 ইউজার: <b>${esc(u ? u.name : `User ${targetUid}`)}</b>\n` +
+    `🆔 ID: <code>${esc(targetUid)}</code>\n\n` +
+    `যে প্রিমিয়াম গ্রুপটি ফ্রি/ম্যানুয়ালি দিতে চান সেটি সিলেক্ট করুন:`;
+  return sendOrEdit(chatId, messageId, text, { inline_keyboard: rows });
 }
 
 async function finalizeReject(adminChatId, orderId, reason) {
@@ -1685,33 +2358,64 @@ async function finalizeReject(adminChatId, orderId, reason) {
   });
 }
 
-async function showAdminUserCard(chatId, targetId, messageId) {
-  const u = DB.users[String(targetId)];
+async function showAdminUserCard(chatId, targetId, messageId, actorId) {
+  const uid = String(targetId);
+  const viewerId = actorId ? String(actorId) : String(chatId);
+  const u = DB.users[uid];
   if (!u) {
-    return sendOrEdit(chatId, messageId, `❌ ID <code>${esc(targetId)}</code> পাওয়া যায়নি।`, {
+    return sendOrEdit(chatId, messageId, `❌ ID <code>${esc(uid)}</code> পাওয়া যায়নি।`, {
       inline_keyboard: [[{ text: '⬅️ ব্যাক', callback_data: 'adm' }]],
     });
   }
+  const approvedOrders = DB.orders
+    .filter((o) => o.userId === uid && o.status === 'approved')
+    .slice()
+    .reverse()
+    .slice(0, 6);
+
+  const grpLines = approvedOrders.length
+    ? '\n\n👑 <b>প্রিমিয়াম গ্রুপসমূহ:</b>\n' +
+      approvedOrders
+        .map((o) => `• ${esc(o.groupName)} (#${o.id}) — ${o.removed ? '🚫 রিমুভড' : '🟢 সক্রিয়'}`)
+        .join('\n')
+    : '\n\n👑 প্রিমিয়াম গ্রুপ: নেই';
+
   const text =
     `👤 <b>${esc(u.name)}</b>\n` +
     `━━━━━━━━━━━━━━━━━━━━\n` +
     `🆔 ID: <code>${u.id}</code>\n` +
     `🔗 Username: ${u.username ? `@${esc(u.username)}` : '—'}\n` +
     `🎁 রেফারেল: <b>${u.referrals || 0}</b> · ব্যালেন্স: <b>${u.refBalance || 0}</b>\n` +
-    `📌 স্ট্যাটাস: <b>${u.banned ? '🚫 ব্যানড' : '🟢 সক্রিয়'}</b>`;
-  return sendOrEdit(chatId, messageId, text, {
-    inline_keyboard: [
-      [
-        { text: '➕ +1 রেফারেল', callback_data: `adm_u_add:${u.id}` },
-        { text: '➖ -1 রেফারেল', callback_data: `adm_u_sub:${u.id}` },
-      ],
-      [
-        { text: '💬 মেসেজ দিন', callback_data: `adm_u_msg:${u.id}` },
-        { text: u.banned ? '✅ আনব্যান' : '🚫 ব্যান', callback_data: `adm_u_ban:${u.id}` },
-      ],
-      [{ text: '⬅️ ব্যাক', callback_data: 'adm' }],
-    ],
-  });
+    `📌 স্ট্যাটাস: <b>${u.banned ? '🚫 ব্যানড' : '🟢 সক্রিয়'}</b>${grpLines}`;
+
+  const rows = [];
+  if (hasPerm(viewerId, 'manualGrant')) {
+    rows.push([{ text: '🎁 ম্যানুয়াল প্রিমিয়াম গ্রুপ দিন', callback_data: `adm_ug:${u.id}` }]);
+    for (const o of approvedOrders) {
+      if (o.removed) {
+        rows.push([{ text: `✅ আনরিমুভ: ${o.groupName.slice(0, 22)} (#${o.id})`, callback_data: `adm_unrm:${o.id}` }]);
+      } else {
+        rows.push([{ text: `🚫 রিমুভ: ${o.groupName.slice(0, 24)} (#${o.id})`, callback_data: `adm_rm:${o.id}` }]);
+      }
+    }
+  }
+  if (hasPerm(viewerId, 'manageUsers')) {
+    rows.push([
+      { text: '➕ +1 রেফারেল', callback_data: `adm_u_add:${u.id}` },
+      { text: '➖ -1 রেফারেল', callback_data: `adm_u_sub:${u.id}` },
+    ]);
+  }
+  const actRow = [];
+  if (hasPerm(viewerId, 'supportReply') || hasPerm(viewerId, 'manageUsers')) {
+    actRow.push({ text: '💬 মেসেজ দিন', callback_data: `adm_u_msg:${u.id}` });
+  }
+  if (hasPerm(viewerId, 'manageUsers') && !isSuperAdmin(u.id)) {
+    actRow.push({ text: u.banned ? '✅ আনব্যান' : '🚫 ব্যান', callback_data: `adm_u_ban:${u.id}` });
+  }
+  if (actRow.length) rows.push(actRow);
+  rows.push([{ text: '⬅️ ব্যাক', callback_data: 'adm' }]);
+
+  return sendOrEdit(chatId, messageId, text, { inline_keyboard: rows });
 }
 
 /* =========================================================
@@ -1725,34 +2429,71 @@ async function createAndSubmitOrder(chatId, user, groupId, methodId, screenshotF
     return showHome(chatId, user.id);
   }
 
-  const trxId = String(trxIdRaw || '').trim().toUpperCase().replace(/\s+/g, '');
+  const rawTrim = String(trxIdRaw || '').trim();
   const isEn = user.lang === 'en';
+  const trxId = rawTrim.toUpperCase().replace(/\s+/g, '');
+  const isLast4 = /^\d{4}$/.test(trxId);
+  const proofType = isLast4 ? 'last4' : 'trx';
+
   if (trxId.length < 4 || trxId.length > 64) {
     return tgCall('sendMessage', {
       chat_id: chatId,
       text: isEn
-        ? '⚠️ Please send a valid Transaction ID (TrxID).'
-        : '⚠️ অনুগ্রহ করে একটি সঠিক Transaction ID (TrxID) লিখুন।',
+        ? '⚠️ Please send a valid <b>TrxID</b> or the <b>last 4 digits</b> of your sender number.'
+        : '⚠️ অনুগ্রহ করে একটি সঠিক <b>TrxID</b> অথবা যে নাম্বার থেকে টাকা পাঠিয়েছেন তার <b>শেষ ৪ ডিজিট</b> লিখুন।',
+      parse_mode: 'HTML',
       reply_markup: {
         inline_keyboard: [[{ text: isEn ? '⬅️ Cancel' : '⬅️ বাতিল', callback_data: `pay:${groupId}:${methodId}` }]],
       },
     });
   }
 
-  // Duplicate TrxID protection
-  const duplicate = DB.orders.find(
-    (o) => (o.status === 'pending' || o.status === 'approved') && o.trxId.toUpperCase() === trxId
-  );
-  if (duplicate) {
-    return tgCall('sendMessage', {
-      chat_id: chatId,
-      text: isEn
-        ? '⚠️ This TrxID has already been submitted! Please check and send a valid unique TrxID.'
-        : '⚠️ এই TrxID টি আগে থেকেই ব্যবহৃত হয়েছে! অনুগ্রহ করে সঠিক TrxID দিন।',
-      reply_markup: {
-        inline_keyboard: [[{ text: isEn ? '⬅️ Back' : '⬅️ ব্যাক', callback_data: `pay:${groupId}:${methodId}` }]],
-      },
-    });
+  // Strict auto-reject on duplicate TrxID (a TrxID can only be used once!)
+  if (proofType === 'trx') {
+    const duplicate = DB.orders.find(
+      (o) =>
+        (o.status === 'pending' || o.status === 'approved') &&
+        o.proofType !== 'last4' &&
+        String(o.trxId || '').toUpperCase() === trxId
+    );
+    if (duplicate) {
+      userStates.delete(user.id);
+      return tgCall('sendMessage', {
+        chat_id: chatId,
+        text: isEn
+          ? `❌ <b>Auto-Rejected!</b>\n━━━━━━━━━━━━━━━━━━━━\n⚠️ The TrxID <code>${esc(trxId)}</code> has already been used! Each TrxID can only be used once.`
+          : `❌ <b>অটো-রিজেক্ট!</b>\n━━━━━━━━━━━━━━━━━━━━\n⚠️ এই TrxID (<code>${esc(trxId)}</code>) টি আগে ব্যবহার করা হয়েছে!\nএকটি TrxID শুধুমাত্র একবারই কাজ করবে।`,
+        parse_mode: 'HTML',
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: isEn ? '🔄 Try With New TrxID' : '🔄 নতুন তথ্য দিয়ে চেষ্টা করুন', callback_data: `paid:${groupId}:${methodId}` }],
+            [{ text: isEn ? '🏠 Home' : '🏠 মেইন মেনু', callback_data: 'home' }],
+          ],
+        },
+      });
+    }
+  } else {
+    // For last-4 digits, only block duplicate same-user pending submission for the same group
+    const dupLast4 = DB.orders.find(
+      (o) =>
+        o.userId === user.id &&
+        o.groupId === groupId &&
+        o.status === 'pending' &&
+        String(o.trxId || '').toUpperCase() === trxId
+    );
+    if (dupLast4) {
+      userStates.delete(user.id);
+      return tgCall('sendMessage', {
+        chat_id: chatId,
+        text: isEn
+          ? `⚠️ You already have a pending request with last 4 digits <code>${esc(trxId)}</code>. Please wait for Admin review.`
+          : `⚠️ আপনার এই শেষ ৪ ডিজিট (<code>${esc(trxId)}</code>) দিয়ে একটি পেমেন্ট আগেই রিভিউতে আছে। অনুগ্রহ করে অপেক্ষা করুন।`,
+        parse_mode: 'HTML',
+        reply_markup: {
+          inline_keyboard: [[{ text: isEn ? '💳 My Payments' : '💳 আমার পেমেন্ট', callback_data: 'my_payments' }]],
+        },
+      });
+    }
   }
 
   const isBinance = method.currency === 'USDT';
@@ -1768,8 +2509,10 @@ async function createAndSubmitOrder(chatId, user, groupId, methodId, screenshotF
     amount: isBinance ? group.priceUsd : group.priceBdt,
     currency: isBinance ? 'USDT' : 'BDT',
     trxId,
+    proofType,
     screenshotFileId: screenshotFileId || '',
     status: 'pending',
+    removed: false,
     deliveredLink: '',
     rejectReason: '',
     createdAt: Date.now(),
@@ -1779,12 +2522,12 @@ async function createAndSubmitOrder(chatId, user, groupId, methodId, screenshotF
   scheduleSave();
   userStates.delete(user.id);
 
-  // Notify user
+  const proofLabel = isLast4 ? (isEn ? 'Last 4 Digits' : 'শেষ ৪ ডিজিট') : 'TrxID';
   await tgCall('sendMessage', {
     chat_id: chatId,
     text: isEn
-      ? `✅ <b>Payment Submitted! (#${order.id})</b>\n━━━━━━━━━━━━━━━━━━━━\n👑 Group: <b>${esc(order.groupName)}</b>\n🧾 TrxID: <code>${esc(order.trxId)}</code>\n⏳ Your payment is under review. You will get the invite link right after approval!`
-      : `✅ <b>পেমেন্ট সফলভাবে জমা হয়েছে! (#${order.id})</b>\n━━━━━━━━━━━━━━━━━━━━\n👑 গ্রুপ: <b>${esc(order.groupName)}</b>\n🧾 TrxID: <code>${esc(order.trxId)}</code>\n⏳ আপনার পেমেন্ট এডমিন রিভিউয়ের জন্য পাঠানো হয়েছে। যাচাই সম্পন্ন হলেই গ্রুপের ইনভাইট লিংক পেয়ে যাবেন!`,
+      ? `✅ <b>Payment Submitted! (#${order.id})</b>\n━━━━━━━━━━━━━━━━━━━━\n👑 Group: <b>${esc(order.groupName)}</b>\n🧾 ${proofLabel}: <code>${esc(order.trxId)}</code>\n⏳ Your payment is under review. You will get the invite link right after approval!`
+      : `✅ <b>পেমেন্ট সফলভাবে জমা হয়েছে! (#${order.id})</b>\n━━━━━━━━━━━━━━━━━━━━\n👑 গ্রুপ: <b>${esc(order.groupName)}</b>\n🧾 ${proofLabel}: <code>${esc(order.trxId)}</code>\n⏳ আপনার পেমেন্ট এডমিন রিভিউয়ের জন্য পাঠানো হয়েছে। যাচাই সম্পন্ন হলেই গ্রুপের ইনভাইট লিংক পেয়ে যাবেন!`,
     parse_mode: 'HTML',
     reply_markup: {
       inline_keyboard: [
@@ -1796,8 +2539,8 @@ async function createAndSubmitOrder(chatId, user, groupId, methodId, screenshotF
     },
   });
 
-  // Notify all admins
-  for (const admId of ADMIN_IDS) {
+  // Notify Super Admins + Managers with approvePayments permission
+  for (const admId of getStaffIds('approvePayments')) {
     await sendOrderReviewCard(admId, order).catch(() => {});
   }
 }
@@ -1839,8 +2582,8 @@ async function handleMessage(msg) {
     });
   }
 
-  // Admin direct-reply to a relayed support message
-  if (isAdmin(userId) && msg.reply_to_message) {
+  // Admin/Manager direct-reply to a relayed support message
+  if (hasPerm(userId, 'supportReply') && msg.reply_to_message) {
     const mappedUserId = DB.supportMap[String(msg.reply_to_message.message_id)];
     if (mappedUserId && !userStates.has(userId)) {
       if (msg.photo && msg.photo.length) {
@@ -1882,8 +2625,8 @@ async function handleMessage(msg) {
       return tgCall('sendMessage', {
         chat_id: chatId,
         text: isEn
-          ? '✅ Screenshot received!\n\n2️⃣ Now please type and send your <b>Transaction ID (TrxID)</b>:'
-          : '✅ স্ক্রিনশট পাওয়া গেছে!\n\n২️⃣ এখন আপনার পেমেন্টের <b>Transaction ID (TrxID)</b> লিখে পাঠান:',
+          ? '✅ Screenshot received!\n\n2️⃣ Now please send your <b>TrxID</b> OR the <b>last 4 digits</b> of the number you paid from:'
+          : '✅ স্ক্রিনশট পাওয়া গেছে!\n\n২️⃣ এখন আপনার <b>TrxID</b> অথবা যে নাম্বার থেকে টাকা দিয়েছেন তার <b>শেষ ৪ ডিজিট</b> লিখে পাঠান:',
         parse_mode: 'HTML',
         reply_markup: {
           inline_keyboard: [[{ text: isEn ? '⬅️ Back / Cancel' : '⬅️ ব্যাক / বাতিল', callback_data: `pay:${st.data.groupId}:${st.data.methodId}` }]],
@@ -1893,8 +2636,8 @@ async function handleMessage(msg) {
     return tgCall('sendMessage', {
       chat_id: chatId,
       text: isEn
-        ? '⚠️ Please send the payment <b>screenshot as a photo</b> first.'
-        : '⚠️ অনুগ্রহ করে প্রথমে পেমেন্টের <b>স্ক্রিনশট (ছবি)</b> পাঠান।',
+        ? '⚠️ Please send the payment <b>screenshot as a photo</b> first.\n<i>(You can also write TrxID or last 4 digits in the photo caption!)</i>'
+        : '⚠️ অনুগ্রহ করে প্রথমে পেমেন্টের <b>স্ক্রিনশট (ছবি)</b> পাঠান।\n<i>(চাইলে স্ক্রিনশটের সাথেই TrxID বা শেষ ৪ ডিজিট লিখে দিতে পারেন!)</i>',
       parse_mode: 'HTML',
     });
   }
@@ -1912,7 +2655,7 @@ async function handleMessage(msg) {
       `━━━━━━━━━━━━━━━━━━━━\n` +
       (text ? esc(text) : '');
 
-    for (const admId of ADMIN_IDS) {
+    for (const admId of getStaffIds('supportReply')) {
       try {
         let sent;
         if (msg.photo && msg.photo.length) {
@@ -1933,7 +2676,6 @@ async function handleMessage(msg) {
         }
         if (sent && sent.message_id) {
           DB.supportMap[String(sent.message_id)] = user.id;
-          // Keep supportMap compact
           const keys = Object.keys(DB.supportMap);
           if (keys.length > 500) delete DB.supportMap[keys[0]];
           scheduleSave();
@@ -1952,15 +2694,17 @@ async function handleMessage(msg) {
     });
   }
 
-  /* --- ADMIN FSM STEPS --- */
+  /* --- ADMIN / MANAGER FSM STEPS --- */
   if (!isAdmin(userId)) return;
 
   if (st.step === 'adm_reject_reason') {
+    if (!hasPerm(userId, 'approvePayments')) return;
     userStates.delete(userId);
     return finalizeReject(chatId, st.data.orderId, text || 'পেমেন্ট তথ্য যাচাই করা যায়নি।');
   }
 
   if (st.step === 'adm_msg_user') {
+    if (!hasPerm(userId, 'approvePayments') && !hasPerm(userId, 'supportReply') && !hasPerm(userId, 'manageUsers')) return;
     const tid = st.data.targetUserId;
     userStates.delete(userId);
     if (msg.photo && msg.photo.length) {
@@ -1980,29 +2724,58 @@ async function handleMessage(msg) {
     return tgCall('sendMessage', { chat_id: chatId, text: `✅ মেসেজ ইউজার <code>${tid}</code>-এর কাছে পাঠানো হয়েছে!`, parse_mode: 'HTML' });
   }
 
-  if (st.step === 'adm_add_group') {
-    const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
-    if (lines.length < 4) {
-      return tgCall('sendMessage', { chat_id: chatId, text: '⚠️ কমপক্ষে ৪ লাইন দিন: নাম, BDT দাম, USDT দাম, ইনভাইট লিংক।' });
+  /* --- INLINE GROUP ADD WIZARD --- */
+  if (st.step === 'adm_gw_name') {
+    if (!hasPerm(userId, 'manageGroups')) return;
+    if (!text) return tgCall('sendMessage', { chat_id: chatId, text: '⚠️ গ্রুপের নাম লিখুন।' });
+    st.data.name = text;
+    st.step = 'adm_gw_bdt';
+    return showGroupWizardStep(chatId, userId, 'adm_gw_bdt', null);
+  }
+  if (st.step === 'adm_gw_bdt') {
+    if (!hasPerm(userId, 'manageGroups')) return;
+    const num = Number(text.replace(/[^\d.]/g, ''));
+    if (!Number.isFinite(num) || num < 0) {
+      return tgCall('sendMessage', { chat_id: chatId, text: '⚠️ সঠিক সংখ্যা দিন (যেমন 350)।' });
     }
-    const g = {
-      id: 'g' + Date.now().toString(36),
-      name: lines[0],
-      priceBdt: Number(lines[1]) || 0,
-      priceUsd: Number(lines[2]) || 0,
-      inviteLink: lines[3],
-      chatId: '',
-      descBn: lines.slice(4).join('\n') || 'এক্সক্লুসিভ প্রিমিয়াম গ্রুপ অ্যাক্সেস',
-      descEn: lines.slice(4).join('\n') || 'Exclusive premium group access',
-      active: true,
-    };
-    DB.groups.push(g);
-    scheduleSave();
-    userStates.delete(userId);
-    return showAdminGroups(chatId, userId, null);
+    st.data.priceBdt = num;
+    st.step = 'adm_gw_usd';
+    return showGroupWizardStep(chatId, userId, 'adm_gw_usd', null);
+  }
+  if (st.step === 'adm_gw_usd') {
+    if (!hasPerm(userId, 'manageGroups')) return;
+    const num = Number(text.replace(/[^\d.]/g, ''));
+    if (!Number.isFinite(num) || num < 0) {
+      return tgCall('sendMessage', { chat_id: chatId, text: '⚠️ সঠিক সংখ্যা দিন (যেমন 3.5)।' });
+    }
+    st.data.priceUsd = num;
+    st.step = 'adm_gw_link';
+    return showGroupWizardStep(chatId, userId, 'adm_gw_link', null);
+  }
+  if (st.step === 'adm_gw_link') {
+    if (!hasPerm(userId, 'manageGroups')) return;
+    const cleanUrl = safeUrl(text);
+    if (!cleanUrl) {
+      return tgCall('sendMessage', { chat_id: chatId, text: '⚠️ সঠিক https:// বা http:// ইনভাইট লিংক পাঠান।' });
+    }
+    st.data.inviteLink = cleanUrl;
+    st.step = 'adm_gw_desc';
+    return showGroupWizardStep(chatId, userId, 'adm_gw_desc', null);
+  }
+  if (st.step === 'adm_gw_desc') {
+    if (!hasPerm(userId, 'manageGroups')) return;
+    st.data.desc = text;
+    st.step = 'adm_gw_chat';
+    return showGroupWizardStep(chatId, userId, 'adm_gw_chat', null);
+  }
+  if (st.step === 'adm_gw_chat') {
+    if (!hasPerm(userId, 'manageGroups')) return;
+    st.data.chatId = text.trim();
+    return finalizeGroupWizard(chatId, userId, null);
   }
 
   if (st.step === 'adm_edit_group') {
+    if (!hasPerm(userId, 'manageGroups')) return;
     const g = DB.groups.find((x) => x.id === st.data.groupId);
     if (g) {
       const f = st.data.field;
@@ -2025,12 +2798,14 @@ async function handleMessage(msg) {
   }
 
   if (st.step === 'adm_pay_num') {
+    if (!hasPerm(userId, 'managePayments')) return;
     const m = DB.paymentMethods[st.data.methodId];
     if (m) { m.number = text; scheduleSave(); }
     userStates.delete(userId);
     return showAdminPaymentEdit(chatId, userId, st.data.methodId, null);
   }
   if (st.step === 'adm_pay_instr') {
+    if (!hasPerm(userId, 'managePayments')) return;
     const m = DB.paymentMethods[st.data.methodId];
     if (m) { m.instructionsBn = text; m.instructionsEn = text; scheduleSave(); }
     userStates.delete(userId);
@@ -2038,6 +2813,7 @@ async function handleMessage(msg) {
   }
 
   if (st.step === 'adm_edit_text') {
+    if (!hasPerm(userId, 'manageTexts')) return;
     const f = st.data.field;
     if (f === 'wbn') DB.settings.welcomeBn = text;
     else if (f === 'wen') DB.settings.welcomeEn = text;
@@ -2056,6 +2832,7 @@ async function handleMessage(msg) {
   }
 
   if (st.step === 'adm_edit_link') {
+    if (!hasPerm(userId, 'manageTexts')) return;
     const f = st.data.field;
     if (f === 'review' || f === 'demo') {
       const cleanUrl = safeUrl(text);
@@ -2064,53 +2841,133 @@ async function handleMessage(msg) {
       }
       if (f === 'review') DB.settings.reviewLink = cleanUrl;
       else DB.settings.demoLink = cleanUrl;
-    }
-    else if (f === 'fjoin') DB.settings.forceJoinChannel = text;
+    } else if (f === 'revch') {
+      DB.settings.reviewChannelId = text.toLowerCase() === 'clear' ? '' : text.trim();
+    } else if (f === 'fjoin') DB.settings.forceJoinChannel = text;
     else if (f === 'rtarget') DB.settings.referralTarget = Math.max(1, Number(text) || 10);
     scheduleSave();
     userStates.delete(userId);
     return showAdminLinks(chatId, userId, null);
   }
 
+  /* --- SEGMENTED FAST BROADCAST --- */
   if (st.step === 'adm_broadcast') {
+    if (!hasPerm(userId, 'broadcast')) return;
+    const audience = (st.data && st.data.audience) || 'all';
     userStates.delete(userId);
-    const ids = Object.keys(DB.users).filter((id) => !DB.users[id].banned);
-    let sentOk = 0;
-    let failed = 0;
+    const ids = Object.keys(DB.users).filter((id) => {
+      if (DB.users[id].banned) return false;
+      if (audience === 'prem') return isPremiumUser(id);
+      if (audience === 'free') return !isPremiumUser(id);
+      return true;
+    });
     const photoId = msg.photo && msg.photo.length ? msg.photo[msg.photo.length - 1].file_id : '';
-    await tgCall('sendMessage', { chat_id: chatId, text: `📢 ${ids.length} জন ইউজারের কাছে ব্রডকাস্ট শুরু হয়েছে...` });
-    for (const id of ids) {
-      try {
-        if (photoId) {
-          await tgCall('sendPhoto', { chat_id: id, photo: photoId, caption: text, parse_mode: 'HTML' });
-        } else {
-          await tgCall('sendMessage', { chat_id: id, text, parse_mode: 'HTML' });
-        }
-        sentOk++;
-      } catch (_) {
-        failed++;
-      }
-      await new Promise((r) => setTimeout(r, 35)); // gentle rate limit
-    }
+    const audienceLabel = audience === 'prem' ? 'প্রিমিয়াম' : audience === 'free' ? 'সাধারণ (ফ্রি)' : 'সকল';
+    await tgCall('sendMessage', { chat_id: chatId, text: `🚀 ${ids.length} জন ${audienceLabel} ইউজারের কাছে ফাস্ট ব্রডকাস্ট শুরু হয়েছে...` });
+
+    const { sentOk, failed } = await fastBroadcast(ids, (id) =>
+      photoId
+        ? tgCall('sendPhoto', { chat_id: id, photo: photoId, caption: text, parse_mode: 'HTML' })
+        : tgCall('sendMessage', { chat_id: id, text, parse_mode: 'HTML' })
+    );
+
     return tgCall('sendMessage', {
       chat_id: chatId,
-      text: `✅ ব্রডকাস্ট সম্পন্ন!\n• সফল: <b>${sentOk}</b>\n• ব্যর্থ/ব্লকড: <b>${failed}</b>`,
+      text: `✅ ফাস্ট ব্রডকাস্ট সম্পন্ন! (${audienceLabel})\n• সফল: <b>${sentOk}</b>\n• ব্যর্থ/ব্লকড: <b>${failed}</b>`,
       parse_mode: 'HTML',
     });
   }
 
-  if (st.step === 'adm_user_lookup') {
+  /* --- MANUAL GRANT USER LOOKUP (ID OR FORWARDED MESSAGE) --- */
+  if (st.step === 'adm_mgrant_user') {
+    if (!hasPerm(userId, 'manualGrant')) return;
+    const fwd = extractForwardedUser(msg);
+    const uid = fwd ? fwd.id : text.replace(/[^\d]/g, '');
+    if (!uid) {
+      return tgCall('sendMessage', {
+        chat_id: chatId,
+        text: '⚠️ সঠিক numeric User ID দিন অথবা ইউজারের একটি মেসেজ ফরোয়ার্ড করুন (ইউজার প্রাইভেট ফরোয়ার্ড হাইড রাখলে তার ID দিন)।',
+      });
+    }
+    if (!DB.users[uid]) {
+      DB.users[uid] = {
+        id: uid,
+        name: fwd ? fwd.name : `User ${uid}`,
+        username: fwd ? fwd.username : '',
+        lang: 'bn',
+        referrals: 0,
+        refBalance: 0,
+        referredBy: '',
+        refCredited: false,
+        banned: false,
+        joinedAt: Date.now(),
+      };
+      scheduleSave();
+    }
     userStates.delete(userId);
-    return showAdminUserCard(chatId, text.replace(/[^\d]/g, ''), null);
+    return showManualGrantGroupPick(chatId, userId, uid, null);
+  }
+
+  /* --- USER LOOKUP (ID OR FORWARDED MESSAGE) --- */
+  if (st.step === 'adm_user_lookup') {
+    if (!hasPerm(userId, 'manageUsers') && !hasPerm(userId, 'manualGrant')) return;
+    const fwd = extractForwardedUser(msg);
+    const uid = fwd ? fwd.id : text.replace(/[^\d]/g, '');
+    userStates.delete(userId);
+    if (!uid) {
+      return sendOrEdit(chatId, null, '⚠️ সঠিক User ID পাওয়া যায়নি। আবার চেষ্টা করুন।', {
+        inline_keyboard: [[{ text: '⬅️ ব্যাক', callback_data: 'adm' }]],
+      });
+    }
+    return showAdminUserCard(chatId, uid, null, userId);
+  }
+
+  /* --- ADD MANAGER (ID OR FORWARDED MESSAGE, SUPER ADMIN ONLY) --- */
+  if (st.step === 'adm_add_mgr') {
+    if (!isSuperAdmin(userId)) return;
+    const fwd = extractForwardedUser(msg);
+    const uid = fwd ? fwd.id : text.replace(/[^\d]/g, '');
+    if (!uid) {
+      return tgCall('sendMessage', {
+        chat_id: chatId,
+        text: '⚠️ সঠিক numeric User ID দিন অথবা ওই ইউজারের একটি মেসেজ ফরোয়ার্ড করুন।',
+      });
+    }
+    if (isSuperAdmin(uid)) {
+      userStates.delete(userId);
+      return tgCall('sendMessage', { chat_id: chatId, text: 'ℹ️ এই ID টি আগেই সুপার এডমিন!' });
+    }
+    const existingUser = DB.users[uid];
+    DB.managers = DB.managers || {};
+    DB.managers[uid] = {
+      name: (fwd && fwd.name) || (existingUser && existingUser.name) || `Manager ${uid}`,
+      addedAt: Date.now(),
+      perms: {
+        approvePayments: true,
+        manageGroups: false,
+        manualGrant: false,
+        managePayments: false,
+        broadcast: false,
+        manageTexts: false,
+        supportReply: true,
+        viewStats: false,
+        manageUsers: false,
+      },
+    };
+    scheduleSave();
+    userStates.delete(userId);
+    return showAdminManagerEdit(chatId, userId, uid, null);
   }
 
   if (st.step === 'adm_import_backup' && msg.document) {
+    if (!isSuperAdmin(userId)) return;
     if ((msg.document.file_size || 0) > MAX_BACKUP_BYTES) {
       return tgCall('sendMessage', { chat_id: chatId, text: '❌ ব্যাকআপ ফাইল খুব বড় (সর্বোচ্চ ৫ MB)।' });
     }
     try {
       const fileInfo = await tgCall('getFile', { file_id: msg.document.file_id });
       const res = await fetch(`${FILE_BASE}/${fileInfo.file_path}`);
+      if (!res.ok) throw new Error('Download failed');
       const parsed = await res.json();
       if (!parsed || typeof parsed !== 'object' || !parsed.settings || !Array.isArray(parsed.groups)) {
         throw new Error('Invalid schema');
@@ -2119,6 +2976,7 @@ async function handleMessage(msg) {
       DB.paymentMethods = parsed.paymentMethods || DB.paymentMethods;
       DB.groups = parsed.groups;
       DB.users = parsed.users || {};
+      DB.managers = parsed.managers && typeof parsed.managers === 'object' ? parsed.managers : (DB.managers || {});
       DB.orders = Array.isArray(parsed.orders) ? parsed.orders : [];
       DB.orderSeq = Number(parsed.orderSeq) || 1001;
       persistNow();
