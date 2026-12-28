@@ -52,6 +52,69 @@ const WEBHOOK_SECRET = String(process.env.WEBHOOK_SECRET || '').trim() || crypto
 const DATA_FILE = path.resolve(process.cwd(), process.env.DATA_FILE || './data/bot-db.json');
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_BACKUP_BYTES = 5 * 1024 * 1024;
+const FIREBASE_DB_URL_ENV = String(process.env.FIREBASE_DB_URL || '').trim().replace(/\/+$/, '');
+const FIREBASE_DB_PATH = String(process.env.FIREBASE_DB_PATH || 'botDB').trim().replace(/^\/+|\/+$/g, '') || 'botDB';
+
+function loadFirebaseCred() {
+  const candidates = [];
+  const rawEnv = String(process.env.FIREBASE_CRED_JSON || '').trim();
+  if (rawEnv) {
+    if (rawEnv.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(rawEnv);
+        if (parsed && parsed.client_email && parsed.private_key && parsed.project_id) {
+          parsed.private_key = String(parsed.private_key).replace(/\\n/g, '\n');
+          return parsed;
+        }
+      } catch (err) {
+        console.error('❌ Invalid JSON in FIREBASE_CRED_JSON env var:', err.message);
+      }
+    } else {
+      candidates.push(rawEnv);
+      if (!path.isAbsolute(rawEnv)) {
+        candidates.push(path.join('/etc/secrets', rawEnv));
+      }
+    }
+  }
+  // Auto-check standard Render Secret File paths
+  candidates.push(
+    '/etc/secrets/FIREBASE_CRED_JSON',
+    '/etc/secrets/firebase-cred.json',
+    '/etc/secrets/firebase.json',
+    '/etc/secrets/serviceAccountKey.json'
+  );
+  for (const filePath of candidates) {
+    try {
+      if (!fs.existsSync(filePath)) continue;
+      const raw = fs.readFileSync(filePath, 'utf8').trim();
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.client_email && parsed.private_key && parsed.project_id) {
+        parsed.private_key = String(parsed.private_key).replace(/\\n/g, '\n');
+        console.log(`🔥 Firebase credentials loaded from secret file: ${path.basename(filePath)}`);
+        return parsed;
+      }
+    } catch (err) {
+      console.error(`❌ Failed to read Firebase credential file (${filePath}):`, err.message);
+    }
+  }
+  return null;
+}
+
+const FIREBASE_CRED = loadFirebaseCred();
+let FIREBASE_DB_URL = '';
+if (FIREBASE_CRED) {
+  const candidateUrl = FIREBASE_DB_URL_ENV || `https://${FIREBASE_CRED.project_id}-default-rtdb.firebaseio.com`;
+  try {
+    const parsedUrl = new URL(candidateUrl);
+    if (parsedUrl.protocol === 'https:') {
+      FIREBASE_DB_URL = candidateUrl.replace(/\/+$/, '');
+    } else {
+      console.error('❌ FIREBASE_DB_URL must use https://');
+    }
+  } catch (_) {
+    console.error('❌ Invalid FIREBASE_DB_URL:', candidateUrl);
+  }
+}
 
 if (!BOT_TOKEN) {
   console.error('❌ BOT_TOKEN is missing! Set BOT_TOKEN in Render Environment Variables or .env file.');
@@ -259,7 +322,40 @@ function createDefaultDB() {
     orders: [],
     orderSeq: 1001,
     managers: {}, // userId -> { name, perms: {...}, addedAt }
+    channelPost: {
+      channels: [], // [{ id, chatId, title }]
+      mainButton: {
+        text: '🎬 এখনই দেখুন',
+        style: 'success', // 'success' | 'primary' | 'danger'
+      },
+      extraButtons: [], // [{ id, text, url, style, enabled }]
+      customTitle: '',
+      titleLinkEnabled: true,
+    },
     supportMap: {}, // adminMsgId -> userId (for direct reply routing)
+  };
+}
+
+function mergeDBWithDefaults(raw) {
+  const defaults = createDefaultDB();
+  if (!raw || typeof raw !== 'object') return defaults;
+  const rawCp = raw.channelPost && typeof raw.channelPost === 'object' ? raw.channelPost : {};
+  return {
+    settings: Object.assign({}, defaults.settings, raw.settings || {}),
+    paymentMethods: Object.assign({}, defaults.paymentMethods, raw.paymentMethods || {}),
+    groups: Array.isArray(raw.groups) ? raw.groups : defaults.groups,
+    users: raw.users && typeof raw.users === 'object' ? raw.users : {},
+    orders: Array.isArray(raw.orders) ? raw.orders : [],
+    orderSeq: Number(raw.orderSeq) || 1001,
+    managers: raw.managers && typeof raw.managers === 'object' ? raw.managers : {},
+    channelPost: {
+      channels: Array.isArray(rawCp.channels) ? rawCp.channels : [],
+      mainButton: Object.assign({}, defaults.channelPost.mainButton, rawCp.mainButton || {}),
+      extraButtons: Array.isArray(rawCp.extraButtons) ? rawCp.extraButtons : [],
+      customTitle: typeof rawCp.customTitle === 'string' ? rawCp.customTitle : '',
+      titleLinkEnabled: rawCp.titleLinkEnabled !== false,
+    },
+    supportMap: raw.supportMap && typeof raw.supportMap === 'object' ? raw.supportMap : {},
   };
 }
 
@@ -268,17 +364,7 @@ function loadDB() {
   try {
     if (!fs.existsSync(DATA_FILE)) return defaults;
     const raw = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
-    if (!raw || typeof raw !== 'object') return defaults;
-    return {
-      settings: Object.assign({}, defaults.settings, raw.settings || {}),
-      paymentMethods: Object.assign({}, defaults.paymentMethods, raw.paymentMethods || {}),
-      groups: Array.isArray(raw.groups) ? raw.groups : defaults.groups,
-      users: raw.users && typeof raw.users === 'object' ? raw.users : {},
-      orders: Array.isArray(raw.orders) ? raw.orders : [],
-      orderSeq: Number(raw.orderSeq) || 1001,
-      managers: raw.managers && typeof raw.managers === 'object' ? raw.managers : {},
-      supportMap: raw.supportMap && typeof raw.supportMap === 'object' ? raw.supportMap : {},
-    };
+    return mergeDBWithDefaults(raw);
   } catch (err) {
     console.error('Failed to read DB file, using defaults:', err.message);
     return defaults;
@@ -287,8 +373,68 @@ function loadDB() {
 
 const DB = loadDB();
 let saveTimer = null;
+let fbSaveTimer = null;
+let fbSaving = false;
+let fbDirty = false;
+let fbReady = false;
+let fbTokenCache = { token: '', expiresAt: 0 };
 
-function persistNow() {
+function base64UrlEncode(input) {
+  return Buffer.from(input)
+    .toString('base64')
+    .replace(/=/g, '')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_');
+}
+
+async function getFirebaseAccessToken() {
+  if (!FIREBASE_CRED) return '';
+  if (fbTokenCache.token && Date.now() < fbTokenCache.expiresAt) {
+    return fbTokenCache.token;
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  const header = base64UrlEncode(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+  const claim = base64UrlEncode(
+    JSON.stringify({
+      iss: FIREBASE_CRED.client_email,
+      scope: 'https://www.googleapis.com/auth/firebase.database https://www.googleapis.com/auth/userinfo.email',
+      aud: 'https://oauth2.googleapis.com/token',
+      iat: nowSec,
+      exp: nowSec + 3600,
+    })
+  );
+  const unsigned = `${header}.${claim}`;
+  const signer = crypto.createSign('RSA-SHA256');
+  signer.update(unsigned);
+  signer.end();
+  const signature = signer
+    .sign(FIREBASE_CRED.private_key, 'base64')
+    .replace(/=/g, '')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_');
+  const jwt = `${unsigned}.${signature}`;
+
+  const body = new URLSearchParams({
+    grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+    assertion: jwt,
+  });
+  const res = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: body.toString(),
+  });
+  const data = await res.json();
+  if (!res.ok || !data.access_token) {
+    throw new Error(`Firebase OAuth error: ${data.error_description || data.error || res.status}`);
+  }
+  fbTokenCache = {
+    token: data.access_token,
+    expiresAt: Date.now() + Math.max(60, (Number(data.expires_in) || 3600) - 120) * 1000,
+  };
+  return data.access_token;
+}
+
+function persistLocalNow() {
   try {
     const dir = path.dirname(DATA_FILE);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
@@ -296,13 +442,92 @@ function persistNow() {
     fs.writeFileSync(tmp, JSON.stringify(DB, null, 2), 'utf8');
     fs.renameSync(tmp, DATA_FILE);
   } catch (err) {
-    console.error('Failed to save DB:', err.message);
+    console.error('Failed to save DB locally:', err.message);
+  }
+}
+
+async function saveToFirebaseNow() {
+  if (!FIREBASE_CRED || !FIREBASE_DB_URL) return false;
+  if (fbSaving) {
+    fbDirty = true;
+    return false;
+  }
+  fbSaving = true;
+  fbDirty = false;
+  try {
+    const token = await getFirebaseAccessToken();
+    const res = await fetch(`${FIREBASE_DB_URL}/${FIREBASE_DB_PATH}.json`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(DB),
+    });
+    if (!res.ok) {
+      const errTxt = await res.text().catch(() => '');
+      throw new Error(`HTTP ${res.status} ${errTxt.slice(0, 120)}`);
+    }
+    return true;
+  } catch (err) {
+    console.error('Firebase save error:', err.message);
+    return false;
+  } finally {
+    fbSaving = false;
+    if (fbDirty) {
+      saveToFirebaseNow().catch(() => {});
+    }
+  }
+}
+
+async function loadFromFirebase() {
+  if (!FIREBASE_CRED || !FIREBASE_DB_URL) return;
+  try {
+    const token = await getFirebaseAccessToken();
+    const res = await fetch(`${FIREBASE_DB_URL}/${FIREBASE_DB_PATH}.json`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) {
+      const errTxt = await res.text().catch(() => '');
+      throw new Error(`HTTP ${res.status} ${errTxt.slice(0, 150)}`);
+    }
+    const data = await res.json();
+    if (data && typeof data === 'object') {
+      const merged = mergeDBWithDefaults(data);
+      Object.assign(DB, merged);
+      persistLocalNow();
+      fbReady = true;
+      console.log(`🔥 Firebase RTDB loaded (${Object.keys(DB.users).length} users, ${DB.groups.length} groups, ${DB.orders.length} orders)`);
+    } else if (data === null) {
+      fbReady = true;
+      await saveToFirebaseNow();
+      console.log('🔥 Firebase RTDB initialized with current bot database.');
+    }
+  } catch (err) {
+    console.error('⚠️ Firebase load failed (continuing with local DB; check FIREBASE_DB_URL & RTDB rules):', err.message);
+  }
+}
+
+function scheduleFirebaseSave() {
+  if (!FIREBASE_CRED || !FIREBASE_DB_URL || !fbReady) return;
+  clearTimeout(fbSaveTimer);
+  fbSaveTimer = setTimeout(() => {
+    saveToFirebaseNow().catch(() => {});
+  }, 800);
+}
+
+function persistNow() {
+  persistLocalNow();
+  if (FIREBASE_CRED && FIREBASE_DB_URL && fbReady) {
+    saveToFirebaseNow().catch(() => {});
   }
 }
 
 function scheduleSave() {
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(persistNow, 250);
+  saveTimer = setTimeout(persistLocalNow, 250);
+  scheduleFirebaseSave();
 }
 
 // In-memory FSM states (cleared naturally on restart)
@@ -321,6 +546,7 @@ const MANAGER_PERMS = [
   { key: 'supportReply', label: 'সাপোর্ট রিপ্লাই' },
   { key: 'viewStats', label: 'রিপোর্ট' },
   { key: 'manageUsers', label: 'ইউজার ম্যানেজ' },
+  { key: 'channelPost', label: 'চ্যানেল পোস্ট' },
 ];
 
 function isSuperAdmin(userId) {
@@ -600,17 +826,128 @@ function tr(userId, bn, en) {
 /* =========================================================
    4. TELEGRAM BOT API WRAPPERS
    ========================================================= */
+const VALID_BTN_STYLES = new Set(['success', 'primary', 'danger']);
+
+function inferButtonStyle(btn) {
+  if (!btn || typeof btn !== 'object') return null;
+  if (btn.style && VALID_BTN_STYLES.has(btn.style)) return btn.style;
+
+  const text = String(btn.text || '');
+  const lower = text.toLowerCase();
+  const cb = String(btn.callback_data || '');
+
+  // Positive reversals must stay green even though they contain "রিমুভ"/"ব্যান"
+  if (text.includes('আনব্যান') || text.includes('আনরিমুভ') || cb.startsWith('adm_unrm:')) {
+    return 'success';
+  }
+  if (text.startsWith('❌') || text.startsWith('⏸') || text.startsWith('🚫') || text.startsWith('🗑️')) {
+    return 'danger';
+  }
+  // Red: Back, Cancel, Delete, Reject, Remove, Ban, End Chat, Turn Off
+  if (
+    /ব্যাক|বাতিল|ডিলিট|রিজেক্ট|রিমুভ|ব্যান|চ্যাট শেষ|বন্ধ করুন|মেইন মেনুতে ফিরুন|cancel|back|delete|reject|remove|ban|end chat|disable/.test(lower) ||
+    cb === 'adm_gw_cancel' ||
+    cb === 'adm_cpw_no' ||
+    cb === 'support_end' ||
+    cb.startsWith('adm_no:') ||
+    cb.startsWith('adm_skipno:') ||
+    cb.startsWith('adm_gdel:') ||
+    cb.startsWith('adm_mdel:') ||
+    cb.startsWith('adm_rm:') ||
+    cb.startsWith('adm_cp_cdel:') ||
+    cb.startsWith('adm_cp_bd:')
+  ) {
+    return 'danger';
+  }
+  // Green: Urgent, Buy, Paid, Approve, Join, Save, Post, Add/New, Claim, Verify, Next
+  if (
+    text.startsWith('✅') ||
+    text.startsWith('🟢') ||
+    /প্রিমিয়াম|কিনুন|টাকা পাঠিয়েছি|অ্যাপ্রুভ|জয়েন|পোস্ট করুন|এখনই পোস্ট|সেভ|যোগ করুন|নতুন|পরের ধাপ|চালু করুন|ক্লেম|যাচাই|ব্রডকাস্ট|ফ্রি গ্রুপ|buy|paid|approve|join|save|post now|claim|verify|next|unlock|enable|manual/.test(lower) ||
+    cb.startsWith('adm_ok:') ||
+    cb.startsWith('paid:') ||
+    cb === 'check_join' ||
+    cb === 'claim_ref' ||
+    cb === 'adm_gadd' ||
+    cb === 'adm_madd' ||
+    cb === 'adm_mgrant' ||
+    cb === 'adm_cp_new' ||
+    cb === 'adm_cpw_go' ||
+    cb === 'adm_cpw_cnext'
+  ) {
+    return 'success';
+  }
+  // Blue (primary): all navigation, info, payment methods, settings & secondary actions
+  return 'primary';
+}
+
+function autoStyleKeyboard(replyMarkup) {
+  if (!replyMarkup || !Array.isArray(replyMarkup.inline_keyboard)) return replyMarkup;
+  return {
+    ...replyMarkup,
+    inline_keyboard: replyMarkup.inline_keyboard.map((row) =>
+      Array.isArray(row)
+        ? row.map((btn) => {
+            if (!btn || typeof btn !== 'object') return btn;
+            const style = inferButtonStyle(btn);
+            return style ? { ...btn, style } : btn;
+          })
+        : row
+    ),
+  };
+}
+
+function stripKeyboardStyles(replyMarkup) {
+  if (!replyMarkup || !Array.isArray(replyMarkup.inline_keyboard)) return replyMarkup;
+  return {
+    ...replyMarkup,
+    inline_keyboard: replyMarkup.inline_keyboard.map((row) =>
+      Array.isArray(row)
+        ? row.map((btn) => {
+            if (!btn || typeof btn !== 'object') return btn;
+            const copy = { ...btn };
+            delete copy.style;
+            return copy;
+          })
+        : row
+    ),
+  };
+}
+
 async function tgCall(method, payload = {}) {
+  const finalPayload =
+    payload && payload.reply_markup && Array.isArray(payload.reply_markup.inline_keyboard)
+      ? { ...payload, reply_markup: autoStyleKeyboard(payload.reply_markup) }
+      : payload;
+
   const res = await fetch(`${API_BASE}/${method}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
+    body: JSON.stringify(finalPayload),
   });
   const data = await res.json();
   if (!data.ok) {
     // Silent fallback when editing unchanged messages
     if (String(data.description || '').includes('message is not modified')) {
       return { ok: true, unchanged: true };
+    }
+    // Backward-compatible retry if a server rejects the optional button `style` field
+    if (
+      finalPayload !== payload &&
+      /style/i.test(String(data.description || ''))
+    ) {
+      const retryPayload = { ...payload, reply_markup: stripKeyboardStyles(payload.reply_markup) };
+      const res2 = await fetch(`${API_BASE}/${method}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(retryPayload),
+      });
+      const data2 = await res2.json();
+      if (data2.ok) return data2.result;
+      if (String(data2.description || '').includes('message is not modified')) {
+        return { ok: true, unchanged: true };
+      }
+      throw new Error(`Telegram ${method} error: ${data2.description || res2.status}`);
     }
     throw new Error(`Telegram ${method} error: ${data.description || res.status}`);
   }
@@ -1061,6 +1398,10 @@ function adminHomeKeyboard(userId) {
     rows.push([{ text: '🎁 ম্যানুয়াল প্রিমিয়াম দিন', callback_data: 'adm_mgrant' }]);
   }
 
+  if (hasPerm(userId, 'channelPost')) {
+    rows.push([{ text: '📣 চ্যানেল পোস্ট', callback_data: 'adm_cp', style: 'success' }]);
+  }
+
   if (isSuperAdmin(userId)) {
     rows.push([
       { text: '👮 ম্যানেজার সেটিংস', callback_data: 'adm_mgrs' },
@@ -1068,7 +1409,7 @@ function adminHomeKeyboard(userId) {
     ]);
   }
 
-  rows.push([{ text: '⬅️ মেইন মেনুতে ফিরুন', callback_data: 'home' }]);
+  rows.push([{ text: '⬅️ মেইন মেনুতে ফিরুন', callback_data: 'home', style: 'danger' }]);
   return { inline_keyboard: rows };
 }
 
@@ -1455,6 +1796,354 @@ async function finalizeGroupWizard(chatId, userId, messageId) {
 }
 
 /* =========================================================
+   6B. CHANNEL POST SYSTEM (Permanent Colored Buttons + Multi-Channel)
+   ========================================================= */
+function styleLabelBn(style) {
+  if (style === 'success') return '🟢 সবুজ';
+  if (style === 'danger') return '🔴 লাল';
+  return '🔵 নীল';
+}
+
+function buildChannelPostMarkup(mainLink) {
+  const cp = DB.channelPost;
+  const rows = [];
+  const cleanMain = safeUrl(mainLink);
+  if (cleanMain && cp.mainButton && cp.mainButton.text) {
+    rows.push([
+      {
+        text: cp.mainButton.text,
+        url: cleanMain,
+        style: VALID_BTN_STYLES.has(cp.mainButton.style) ? cp.mainButton.style : 'success',
+      },
+    ]);
+  }
+  for (const b of cp.extraButtons || []) {
+    if (b.enabled === false) continue;
+    const u = safeUrl(b.url);
+    if (!u || !b.text) continue;
+    rows.push([
+      {
+        text: b.text,
+        url: u,
+        style: VALID_BTN_STYLES.has(b.style) ? b.style : 'primary',
+      },
+    ]);
+  }
+  return rows.length ? { inline_keyboard: rows } : undefined;
+}
+
+function buildChannelPostCaption(draft) {
+  const title = String(draft.title || '').trim();
+  const cleanLink = safeUrl(draft.link);
+  if (title) {
+    if (draft.useTitleLink && cleanLink) {
+      return `<a href="${esc(cleanLink)}"><b>${esc(title)}</b></a>`;
+    }
+    return `<b>${esc(title)}</b>`;
+  }
+  if (draft.useTitleLink && cleanLink) {
+    return `<a href="${esc(cleanLink)}"><b>${esc(cleanLink)}</b></a>`;
+  }
+  return '';
+}
+
+async function sendChannelPostToChat(targetChatId, draft) {
+  const caption = buildChannelPostCaption(draft);
+  const replyMarkup = buildChannelPostMarkup(draft.link);
+  if (draft.mediaType === 'photo' && draft.mediaFileId) {
+    return tgCall('sendPhoto', {
+      chat_id: targetChatId,
+      photo: draft.mediaFileId,
+      ...(caption ? { caption: caption.slice(0, 1020), parse_mode: 'HTML' } : {}),
+      ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+    });
+  }
+  if (draft.mediaType === 'video' && draft.mediaFileId) {
+    return tgCall('sendVideo', {
+      chat_id: targetChatId,
+      video: draft.mediaFileId,
+      ...(caption ? { caption: caption.slice(0, 1020), parse_mode: 'HTML' } : {}),
+      ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+    });
+  }
+  if (!caption && !replyMarkup) {
+    throw new Error('Empty post');
+  }
+  return tgCall('sendMessage', {
+    chat_id: targetChatId,
+    text: caption || '🔗',
+    parse_mode: 'HTML',
+    ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+  });
+}
+
+async function showChannelPostHome(chatId, userId, messageId) {
+  if (!hasPerm(userId, 'channelPost')) return;
+  userStates.delete(String(userId));
+  const cp = DB.channelPost;
+  const activeBtns = (cp.extraButtons || []).filter((b) => b.enabled !== false).length;
+  const text =
+    `📣 <b>চ্যানেল পোস্ট ও পারমানেন্ট বাটন সিস্টেম</b>\n` +
+    `━━━━━━━━━━━━━━━━━━━━\n` +
+    `📺 সেভ করা চ্যানেল: <b>${(cp.channels || []).length} টি</b>\n` +
+    `🔘 প্রথম বাটন: <b>${esc(cp.mainButton.text)}</b> (${styleLabelBn(cp.mainButton.style)})\n` +
+    `➕ নিচের পারমানেন্ট বাটন: <b>${activeBtns} টি চালু</b>\n` +
+    `📝 কাস্টম টাইটেল: <b>${cp.customTitle ? '✅ সেট করা আছে' : 'সেট নেই'}</b>\n` +
+    `━━━━━━━━━━━━━━━━━━━━\n` +
+    `👇 এখান থেকে চ্যানেলে পোস্ট করুন অথবা বাটন/টাইটেল সেট করুন:`;
+  return sendOrEdit(chatId, messageId, text, {
+    inline_keyboard: [
+      [{ text: '🚀 চ্যানেলে পোস্ট করুন', callback_data: 'adm_cp_new', style: 'success' }],
+      [
+        { text: '📺 চ্যানেল লিস্ট', callback_data: 'adm_cp_chs', style: 'primary' },
+        { text: '🔘 বাটন সেটিংস', callback_data: 'adm_cp_btns', style: 'primary' },
+      ],
+      [{ text: '📝 কাস্টম টাইটেল সেট', callback_data: 'adm_cp_title', style: 'primary' }],
+      [{ text: '⬅️ ব্যাক', callback_data: 'adm', style: 'danger' }],
+    ],
+  });
+}
+
+async function showChannelPostChannels(chatId, userId, messageId) {
+  if (!hasPerm(userId, 'channelPost')) return;
+  userStates.delete(String(userId));
+  const list = DB.channelPost.channels || [];
+  const rows = list.map((ch) => [
+    { text: `📺 ${ch.title} (${ch.chatId})`, callback_data: `adm_cp_cdel:${ch.id}`, style: 'danger' },
+  ]);
+  rows.push([{ text: '➕ নতুন চ্যানেল যোগ করুন', callback_data: 'adm_cp_cadd', style: 'success' }]);
+  rows.push([{ text: '⬅️ ব্যাক', callback_data: 'adm_cp', style: 'danger' }]);
+  const text =
+    `📺 <b>চ্যানেল লিস্ট (${list.length})</b>\n` +
+    `━━━━━━━━━━━━━━━━━━━━\n` +
+    (list.length
+      ? 'কোনো চ্যানেল মুছতে চাইলে তার নামের উপর ক্লিক করুন।\n<i>(পোস্ট যাওয়ার জন্য বটকে প্রতিটি চ্যানেলে Admin রাখুন।)</i>'
+      : 'এখনো কোনো চ্যানেল যোগ করা হয়নি। নিচের সবুজ বাটনে ক্লিক করে যোগ করুন।');
+  return sendOrEdit(chatId, messageId, text, { inline_keyboard: rows });
+}
+
+async function showChannelPostButtons(chatId, userId, messageId) {
+  if (!hasPerm(userId, 'channelPost')) return;
+  userStates.delete(String(userId));
+  const cp = DB.channelPost;
+  const rows = [
+    [
+      {
+        text: `1️⃣ প্রথম বাটন: ${cp.mainButton.text} (${styleLabelBn(cp.mainButton.style)})`,
+        callback_data: 'adm_cp_mb',
+        style: cp.mainButton.style || 'success',
+      },
+    ],
+  ];
+  for (const b of cp.extraButtons || []) {
+    rows.push([
+      {
+        text: `${b.enabled !== false ? '🟢' : '⚪'} ${b.text} (${styleLabelBn(b.style)})`,
+        callback_data: `adm_cp_b:${b.id}`,
+        style: b.enabled !== false ? (b.style || 'primary') : 'danger',
+      },
+    ]);
+  }
+  rows.push([{ text: '➕ নতুন পারমানেন্ট বাটন যোগ করুন', callback_data: 'adm_cp_badd', style: 'success' }]);
+  rows.push([{ text: '⬅️ ব্যাক', callback_data: 'adm_cp', style: 'danger' }]);
+  const text =
+    `🔘 <b>পারমানেন্ট বাটন ম্যানেজ</b>\n` +
+    `━━━━━━━━━━━━━━━━━━━━\n` +
+    `• <b>প্রথম বাটন:</b> নাম ও কালার স্থায়ী থাকবে, শুধু পোস্ট করার সময় নতুন লিংক দিবেন।\n` +
+    `• <b>নিচের বাটনগুলো:</b> নাম, লিংক ও কালার স্থায়ী থাকবে এবং প্রতিটি পোস্টে অটো যুক্ত হবে।`;
+  return sendOrEdit(chatId, messageId, text, { inline_keyboard: rows });
+}
+
+async function showChannelPostMainBtnEdit(chatId, userId, messageId) {
+  if (!hasPerm(userId, 'channelPost')) return;
+  const mb = DB.channelPost.mainButton;
+  const text =
+    `1️⃣ <b>প্রথম বাটন সেটিংস</b>\n` +
+    `━━━━━━━━━━━━━━━━━━━━\n` +
+    `নাম: <b>${esc(mb.text)}</b>\n` +
+    `কালার: <b>${styleLabelBn(mb.style)}</b>\n\n` +
+    `<i>পোস্ট করার সময় আপনি শুধু এই বাটনের লিংক দিবেন।</i>`;
+  return sendOrEdit(chatId, messageId, text, {
+    inline_keyboard: [
+      [{ text: '✏️ বাটনের নাম পরিবর্তন', callback_data: 'adm_cp_mbn', style: 'primary' }],
+      [
+        { text: '🟢 সবুজ', callback_data: 'adm_cp_mbc:success', style: 'success' },
+        { text: '🔵 নীল', callback_data: 'adm_cp_mbc:primary', style: 'primary' },
+        { text: '🔴 লাল', callback_data: 'adm_cp_mbc:danger', style: 'danger' },
+      ],
+      [{ text: '⬅️ ব্যাক', callback_data: 'adm_cp_btns', style: 'danger' }],
+    ],
+  });
+}
+
+async function showChannelPostExtraBtnEdit(chatId, userId, btnId, messageId) {
+  if (!hasPerm(userId, 'channelPost')) return;
+  const b = (DB.channelPost.extraButtons || []).find((x) => x.id === btnId);
+  if (!b) return showChannelPostButtons(chatId, userId, messageId);
+  const text =
+    `🔘 <b>বাটন এডিট</b>\n` +
+    `━━━━━━━━━━━━━━━━━━━━\n` +
+    `নাম: <b>${esc(b.text)}</b>\n` +
+    `লিংক: <code>${esc(b.url)}</code>\n` +
+    `কালার: <b>${styleLabelBn(b.style)}</b>\n` +
+    `স্ট্যাটাস: <b>${b.enabled !== false ? '🟢 চালু' : '⚪ বন্ধ'}</b>`;
+  return sendOrEdit(chatId, messageId, text, {
+    inline_keyboard: [
+      [
+        { text: '✏️ নাম এডিট', callback_data: `adm_cp_bn:${b.id}`, style: 'primary' },
+        { text: '🔗 লিংক এডিট', callback_data: `adm_cp_bu:${b.id}`, style: 'primary' },
+      ],
+      [
+        { text: '🟢 সবুজ', callback_data: `adm_cp_bc:${b.id}:success`, style: 'success' },
+        { text: '🔵 নীল', callback_data: `adm_cp_bc:${b.id}:primary`, style: 'primary' },
+        { text: '🔴 লাল', callback_data: `adm_cp_bc:${b.id}:danger`, style: 'danger' },
+      ],
+      [
+        { text: b.enabled !== false ? '⏸ বন্ধ করুন' : '▶️ চালু করুন', callback_data: `adm_cp_bt:${b.id}`, style: b.enabled !== false ? 'danger' : 'success' },
+        { text: '🗑️ ডিলিট', callback_data: `adm_cp_bd:${b.id}`, style: 'danger' },
+      ],
+      [{ text: '⬅️ ব্যাক', callback_data: 'adm_cp_btns', style: 'danger' }],
+    ],
+  });
+}
+
+async function showChannelPostTitleSettings(chatId, userId, messageId) {
+  if (!hasPerm(userId, 'channelPost')) return;
+  userStates.delete(String(userId));
+  const cur = DB.channelPost.customTitle;
+  const text =
+    `📝 <b>কাস্টম টাইটেল টেমপ্লেট</b>\n` +
+    `━━━━━━━━━━━━━━━━━━━━\n` +
+    (cur ? `বর্তমান সেভ করা টাইটেল:\n<b>${esc(cur)}</b>` : '<i>কোনো কাস্টম টাইটেল সেট করা নেই।</i>') +
+    `\n\nপোস্ট করার সময় এক ক্লিকেই এই টাইটেল ব্যবহার করতে পারবেন।`;
+  const rows = [[{ text: '✏️ কাস্টম টাইটেল লিখুন', callback_data: 'adm_cp_tset', style: 'success' }]];
+  if (cur) rows.push([{ text: '🗑️ টাইটেল মুছুন', callback_data: 'adm_cp_tclr', style: 'danger' }]);
+  rows.push([{ text: '⬅️ ব্যাক', callback_data: 'adm_cp', style: 'danger' }]);
+  return sendOrEdit(chatId, messageId, text, { inline_keyboard: rows });
+}
+
+async function showChannelPostChannelPicker(chatId, userId, messageId) {
+  const st = userStates.get(String(userId));
+  const selected = new Set((st && st.data && st.data.selectedIds) || []);
+  const list = DB.channelPost.channels || [];
+  if (!list.length) {
+    userStates.delete(String(userId));
+    return sendOrEdit(
+      chatId,
+      messageId,
+      '⚠️ <b>কোনো চ্যানেল যোগ করা নেই!</b>\nআগে <b>📺 চ্যানেল লিস্ট</b> থেকে কমপক্ষে একটি চ্যানেল যোগ করুন।',
+      {
+        inline_keyboard: [
+          [{ text: '➕ চ্যানেল যোগ করুন', callback_data: 'adm_cp_cadd', style: 'success' }],
+          [{ text: '⬅️ ব্যাক', callback_data: 'adm_cp', style: 'danger' }],
+        ],
+      }
+    );
+  }
+  const rows = list.map((ch, idx) => {
+    const isOn = selected.has(ch.id);
+    return [
+      {
+        text: `${isOn ? '✅' : '⬜'} ${ch.title}`,
+        callback_data: `adm_cpw_ctog:${idx}`,
+        style: isOn ? 'success' : 'primary',
+      },
+    ];
+  });
+  rows.push([
+    { text: '✅ সব সিলেক্ট', callback_data: 'adm_cpw_call', style: 'primary' },
+    { text: `➡️ পরের ধাপে যান (${selected.size})`, callback_data: 'adm_cpw_cnext', style: 'success' },
+  ]);
+  rows.push([{ text: '❌ বাতিল', callback_data: 'adm_cpw_no', style: 'danger' }]);
+  return sendOrEdit(
+    chatId,
+    messageId,
+    `🚀 <b>চ্যানেল পোস্ট (ধাপ ১/৪)</b>\n━━━━━━━━━━━━━━━━━━━━\nযেকোনো ১টি বা একাধিক চ্যানেল সিলেক্ট করুন, তারপর <b>➡️ পরের ধাপে যান</b> চাপুন:`,
+    { inline_keyboard: rows }
+  );
+}
+
+async function showChannelPostWizardStep(chatId, userId, step, messageId) {
+  const st = userStates.get(String(userId));
+  const d = (st && st.data) || {};
+  if (step === 'adm_cpw_link') {
+    return sendOrEdit(
+      chatId,
+      messageId,
+      `🚀 <b>চ্যানেল পোস্ট (ধাপ ২/৪)</b>\n━━━━━━━━━━━━━━━━━━━━\n🔗 <b>আসল লিংকটি</b> পাঠান (<code>https://...</code>):\n<i>এই লিংক প্রথম বাটনে (<b>${esc(DB.channelPost.mainButton.text)}</b>) এবং টাইটেলে ব্লু লিংক হিসেবে যুক্ত হবে।</i>`,
+      {
+        inline_keyboard: [
+          [{ text: '⏭️ লিংক ছাড়া এগিয়ে যান', callback_data: 'adm_cpw_skip', style: 'primary' }],
+          [{ text: '❌ বাতিল', callback_data: 'adm_cpw_no', style: 'danger' }],
+        ],
+      }
+    );
+  }
+  if (step === 'adm_cpw_media') {
+    return sendOrEdit(
+      chatId,
+      messageId,
+      `🚀 <b>চ্যানেল পোস্ট (ধাপ ৩/৪)</b>\n━━━━━━━━━━━━━━━━━━━━\n🖼️ <b>ইমেজ অথবা ভিডিও</b> পাঠান:\n<i>(শুধু টেক্সট পোস্ট চাইলে স্কিপ করুন।)</i>`,
+      {
+        inline_keyboard: [
+          [{ text: '⏭️ মিডিয়া ছাড়া এগিয়ে যান', callback_data: 'adm_cpw_skip', style: 'primary' }],
+          [{ text: '❌ বাতিল', callback_data: 'adm_cpw_no', style: 'danger' }],
+        ],
+      }
+    );
+  }
+  if (step === 'adm_cpw_title') {
+    const saved = DB.channelPost.customTitle;
+    const rows = [];
+    if (saved) {
+      rows.push([{ text: '📌 সেভ করা কাস্টম টাইটেল ব্যবহার করুন', callback_data: 'adm_cpw_ut', style: 'success' }]);
+    }
+    rows.push([{ text: '⏭️ টাইটেল ছাড়া এগিয়ে যান', callback_data: 'adm_cpw_skip', style: 'primary' }]);
+    rows.push([{ text: '❌ বাতিল', callback_data: 'adm_cpw_no', style: 'danger' }]);
+    return sendOrEdit(
+      chatId,
+      messageId,
+      `🚀 <b>চ্যানেল পোস্ট (ধাপ ৪/৪)</b>\n━━━━━━━━━━━━━━━━━━━━\n📝 পোস্টের <b>টাইটেল</b> লিখুন:\n<i>টাইটেল অটো <b>বোল্ড</b> হবে এবং লিংক থাকলে নীল ক্লিকেবল লিংকসহ পোস্ট হবে।</i>` +
+        (saved ? `\n\n💾 সেভ করা কাস্টম টাইটেল:\n<code>${esc(saved)}</code>` : ''),
+      { inline_keyboard: rows }
+    );
+  }
+  // Preview & Publish confirmation
+  const chCount = (d.selectedIds || []).length;
+  const extraCount = (DB.channelPost.extraButtons || []).filter((b) => b.enabled !== false && safeUrl(b.url)).length;
+  const formattedTitle = buildChannelPostCaption(d) || '<i>(টাইটেল নেই)</i>';
+  const mediaLabel = d.mediaType === 'photo' ? '🖼️ ছবি' : d.mediaType === 'video' ? '🎬 ভিডিও' : '📝 শুধু টেক্সট';
+  const summary =
+    `✅ <b>পোস্ট প্রিভিউ ও পাবলিশ</b>\n` +
+    `━━━━━━━━━━━━━━━━━━━━\n` +
+    `📺 সিলেক্টেড চ্যানেল: <b>${chCount} টি</b>\n` +
+    `🎞️ মিডিয়া: <b>${mediaLabel}</b>\n` +
+    `🔗 আসল লিংক: <code>${esc(d.link || 'নেই')}</code>\n` +
+    `🔘 বাটন: প্রথম বাটন ${d.link ? '✅' : '—'} + নিচে ${extraCount}টি পারমানেন্ট বাটন\n` +
+    `━━━━━━━━━━━━━━━━━━━━\n` +
+    `টাইটেল প্রিভিউ:\n${formattedTitle}`;
+  const rows = [
+    [
+      {
+        text: `🔗 টাইটেলে ব্লু লিংক: ${d.useTitleLink ? '✅ চালু' : '❌ বন্ধ'}`,
+        callback_data: 'adm_cpw_tlink',
+        style: d.useTitleLink ? 'success' : 'danger',
+      },
+    ],
+    [
+      {
+        text: `🤖 বটের সবার কাছেও পোস্ট হবে: ${d.alsoBroadcast ? '✅ হ্যাঁ' : '❌ না'}`,
+        callback_data: 'adm_cpw_bc',
+        style: d.alsoBroadcast ? 'success' : 'primary',
+      },
+    ],
+    [{ text: '🚀 এখনই পোস্ট করুন', callback_data: 'adm_cpw_go', style: 'success' }],
+    [{ text: '❌ বাতিল', callback_data: 'adm_cpw_no', style: 'danger' }],
+  ];
+  return sendOrEdit(chatId, messageId, summary, { inline_keyboard: rows });
+}
+
+/* =========================================================
    7. CALLBACK QUERY ROUTER
    ========================================================= */
 async function handleCallback(cb) {
@@ -1742,6 +2431,268 @@ async function handleCallback(cb) {
       scheduleSave();
     }
     return showAdminManagers(chatId, userId, msgId);
+  }
+
+  /* --- CHANNEL POST SYSTEM --- */
+  if (data === 'adm_cp') {
+    if (!hasPerm(userId, 'channelPost')) return deny();
+    return showChannelPostHome(chatId, userId, msgId);
+  }
+  if (data === 'adm_cp_chs') {
+    if (!hasPerm(userId, 'channelPost')) return deny();
+    return showChannelPostChannels(chatId, userId, msgId);
+  }
+  if (data === 'adm_cp_cadd') {
+    if (!hasPerm(userId, 'channelPost')) return deny();
+    userStates.set(userId, { step: 'adm_cp_addch', data: {} });
+    return sendOrEdit(
+      chatId,
+      msgId,
+      '➕ <b>নতুন চ্যানেল যোগ করুন</b>\n━━━━━━━━━━━━━━━━━━━━\nচ্যানেলের <b>@username</b> অথবা numeric <b>Chat ID</b> (যেমন <code>-1001234567890</code>) পাঠান অথবা ওই চ্যানেল থেকে একটি মেসেজ ফরোয়ার্ড করুন:\n\n<i>মনে রাখুন: বটকে ওই চ্যানেলে Post Messages পারমিশনসহ এডমিন রাখবেন।</i>',
+      { inline_keyboard: [[{ text: '⬅️ ব্যাক', callback_data: 'adm_cp_chs', style: 'danger' }]] }
+    );
+  }
+  if (data.startsWith('adm_cp_cdel:')) {
+    if (!hasPerm(userId, 'channelPost')) return deny();
+    const chId = data.slice(12);
+    DB.channelPost.channels = (DB.channelPost.channels || []).filter((c) => c.id !== chId);
+    scheduleSave();
+    return showChannelPostChannels(chatId, userId, msgId);
+  }
+  if (data === 'adm_cp_btns') {
+    if (!hasPerm(userId, 'channelPost')) return deny();
+    return showChannelPostButtons(chatId, userId, msgId);
+  }
+  if (data === 'adm_cp_mb') {
+    if (!hasPerm(userId, 'channelPost')) return deny();
+    return showChannelPostMainBtnEdit(chatId, userId, msgId);
+  }
+  if (data === 'adm_cp_mbn') {
+    if (!hasPerm(userId, 'channelPost')) return deny();
+    userStates.set(userId, { step: 'adm_cp_mbname', data: {} });
+    return sendOrEdit(chatId, msgId, '✏️ <b>প্রথম বাটনের নতুন নাম</b> লিখুন:', {
+      inline_keyboard: [[{ text: '⬅️ ব্যাক', callback_data: 'adm_cp_mb', style: 'danger' }]],
+    });
+  }
+  if (data.startsWith('adm_cp_mbc:')) {
+    if (!hasPerm(userId, 'channelPost')) return deny();
+    const stVal = data.slice(11);
+    if (VALID_BTN_STYLES.has(stVal)) {
+      DB.channelPost.mainButton.style = stVal;
+      scheduleSave();
+    }
+    return showChannelPostMainBtnEdit(chatId, userId, msgId);
+  }
+  if (data === 'adm_cp_badd') {
+    if (!hasPerm(userId, 'channelPost')) return deny();
+    userStates.set(userId, { step: 'adm_cp_bw_name', data: {} });
+    return sendOrEdit(chatId, msgId, '➕ <b>নতুন পারমানেন্ট বাটন (ধাপ ১/২)</b>\n━━━━━━━━━━━━━━━━━━━━\n✏️ বাটনের <b>নাম</b> লিখুন:', {
+      inline_keyboard: [[{ text: '❌ বাতিল', callback_data: 'adm_cp_btns', style: 'danger' }]],
+    });
+  }
+  if (data.startsWith('adm_cp_b:')) {
+    if (!hasPerm(userId, 'channelPost')) return deny();
+    return showChannelPostExtraBtnEdit(chatId, userId, data.slice(9), msgId);
+  }
+  if (data.startsWith('adm_cp_bn:')) {
+    if (!hasPerm(userId, 'channelPost')) return deny();
+    const bid = data.slice(10);
+    userStates.set(userId, { step: 'adm_cp_ebname', data: { btnId: bid } });
+    return sendOrEdit(chatId, msgId, '✏️ বাটনের <b>নতুন নাম</b> লিখুন:', {
+      inline_keyboard: [[{ text: '⬅️ ব্যাক', callback_data: `adm_cp_b:${bid}`, style: 'danger' }]],
+    });
+  }
+  if (data.startsWith('adm_cp_bu:')) {
+    if (!hasPerm(userId, 'channelPost')) return deny();
+    const bid = data.slice(10);
+    userStates.set(userId, { step: 'adm_cp_eburl', data: { btnId: bid } });
+    return sendOrEdit(chatId, msgId, '🔗 বাটনের <b>নতুন লিংক</b> পাঠান (<code>https://...</code>):', {
+      inline_keyboard: [[{ text: '⬅️ ব্যাক', callback_data: `adm_cp_b:${bid}`, style: 'danger' }]],
+    });
+  }
+  if (data.startsWith('adm_cp_bc:')) {
+    if (!hasPerm(userId, 'channelPost')) return deny();
+    const [, bid, stVal] = data.split(':');
+    const b = (DB.channelPost.extraButtons || []).find((x) => x.id === bid);
+    if (b && VALID_BTN_STYLES.has(stVal)) {
+      b.style = stVal;
+      scheduleSave();
+    }
+    return showChannelPostExtraBtnEdit(chatId, userId, bid, msgId);
+  }
+  if (data.startsWith('adm_cp_bt:')) {
+    if (!hasPerm(userId, 'channelPost')) return deny();
+    const bid = data.slice(10);
+    const b = (DB.channelPost.extraButtons || []).find((x) => x.id === bid);
+    if (b) {
+      b.enabled = b.enabled === false;
+      scheduleSave();
+    }
+    return showChannelPostExtraBtnEdit(chatId, userId, bid, msgId);
+  }
+  if (data.startsWith('adm_cp_bd:')) {
+    if (!hasPerm(userId, 'channelPost')) return deny();
+    const bid = data.slice(10);
+    DB.channelPost.extraButtons = (DB.channelPost.extraButtons || []).filter((x) => x.id !== bid);
+    scheduleSave();
+    return showChannelPostButtons(chatId, userId, msgId);
+  }
+  if (data === 'adm_cp_title') {
+    if (!hasPerm(userId, 'channelPost')) return deny();
+    return showChannelPostTitleSettings(chatId, userId, msgId);
+  }
+  if (data === 'adm_cp_tset') {
+    if (!hasPerm(userId, 'channelPost')) return deny();
+    userStates.set(userId, { step: 'adm_cp_settitle', data: {} });
+    return sendOrEdit(chatId, msgId, '✏️ আপনার <b>পারমানেন্ট কাস্টম টাইটেল</b> লিখুন:', {
+      inline_keyboard: [[{ text: '⬅️ ব্যাক', callback_data: 'adm_cp_title', style: 'danger' }]],
+    });
+  }
+  if (data === 'adm_cp_tclr') {
+    if (!hasPerm(userId, 'channelPost')) return deny();
+    DB.channelPost.customTitle = '';
+    scheduleSave();
+    return showChannelPostTitleSettings(chatId, userId, msgId);
+  }
+
+  /* --- CHANNEL POST WIZARD --- */
+  if (data === 'adm_cp_new') {
+    if (!hasPerm(userId, 'channelPost')) return deny();
+    userStates.set(userId, {
+      step: 'adm_cpw_pick',
+      data: {
+        selectedIds: [],
+        link: '',
+        mediaType: '',
+        mediaFileId: '',
+        title: '',
+        useTitleLink: DB.channelPost.titleLinkEnabled !== false,
+        alsoBroadcast: false,
+      },
+    });
+    return showChannelPostChannelPicker(chatId, userId, msgId);
+  }
+  if (data.startsWith('adm_cpw_ctog:')) {
+    if (!hasPerm(userId, 'channelPost')) return deny();
+    const st = userStates.get(userId);
+    if (!st || !st.data) return showChannelPostHome(chatId, userId, msgId);
+    const idx = Number(data.slice(13));
+    const ch = (DB.channelPost.channels || [])[idx];
+    if (ch) {
+      const set = new Set(st.data.selectedIds || []);
+      if (set.has(ch.id)) set.delete(ch.id);
+      else set.add(ch.id);
+      st.data.selectedIds = Array.from(set);
+    }
+    return showChannelPostChannelPicker(chatId, userId, msgId);
+  }
+  if (data === 'adm_cpw_call') {
+    if (!hasPerm(userId, 'channelPost')) return deny();
+    const st = userStates.get(userId);
+    if (!st || !st.data) return showChannelPostHome(chatId, userId, msgId);
+    const allIds = (DB.channelPost.channels || []).map((c) => c.id);
+    st.data.selectedIds = st.data.selectedIds.length === allIds.length ? [] : allIds;
+    return showChannelPostChannelPicker(chatId, userId, msgId);
+  }
+  if (data === 'adm_cpw_cnext') {
+    if (!hasPerm(userId, 'channelPost')) return deny();
+    const st = userStates.get(userId);
+    if (!st || !st.data || !st.data.selectedIds.length) {
+      return tgCall('sendMessage', { chat_id: chatId, text: '⚠️ কমপক্ষে একটি চ্যানেল সিলেক্ট করুন।' });
+    }
+    st.step = 'adm_cpw_link';
+    return showChannelPostWizardStep(chatId, userId, 'adm_cpw_link', msgId);
+  }
+  if (data === 'adm_cpw_skip') {
+    if (!hasPerm(userId, 'channelPost')) return deny();
+    const st = userStates.get(userId);
+    if (!st || !st.data) return showChannelPostHome(chatId, userId, msgId);
+    if (st.step === 'adm_cpw_link') {
+      st.data.link = '';
+      st.step = 'adm_cpw_media';
+      return showChannelPostWizardStep(chatId, userId, 'adm_cpw_media', msgId);
+    }
+    if (st.step === 'adm_cpw_media') {
+      st.data.mediaType = '';
+      st.data.mediaFileId = '';
+      st.step = 'adm_cpw_title';
+      return showChannelPostWizardStep(chatId, userId, 'adm_cpw_title', msgId);
+    }
+    if (st.step === 'adm_cpw_title') {
+      st.data.title = '';
+      st.step = 'adm_cpw_confirm';
+      return showChannelPostWizardStep(chatId, userId, 'adm_cpw_confirm', msgId);
+    }
+    return showChannelPostHome(chatId, userId, msgId);
+  }
+  if (data === 'adm_cpw_ut') {
+    if (!hasPerm(userId, 'channelPost')) return deny();
+    const st = userStates.get(userId);
+    if (!st || !st.data) return showChannelPostHome(chatId, userId, msgId);
+    st.data.title = DB.channelPost.customTitle || '';
+    st.step = 'adm_cpw_confirm';
+    return showChannelPostWizardStep(chatId, userId, 'adm_cpw_confirm', msgId);
+  }
+  if (data === 'adm_cpw_tlink') {
+    if (!hasPerm(userId, 'channelPost')) return deny();
+    const st = userStates.get(userId);
+    if (!st || !st.data) return showChannelPostHome(chatId, userId, msgId);
+    st.data.useTitleLink = !st.data.useTitleLink;
+    return showChannelPostWizardStep(chatId, userId, 'adm_cpw_confirm', msgId);
+  }
+  if (data === 'adm_cpw_bc') {
+    if (!hasPerm(userId, 'channelPost')) return deny();
+    const st = userStates.get(userId);
+    if (!st || !st.data) return showChannelPostHome(chatId, userId, msgId);
+    st.data.alsoBroadcast = !st.data.alsoBroadcast;
+    return showChannelPostWizardStep(chatId, userId, 'adm_cpw_confirm', msgId);
+  }
+  if (data === 'adm_cpw_no') {
+    userStates.delete(userId);
+    return showChannelPostHome(chatId, userId, msgId);
+  }
+  if (data === 'adm_cpw_go') {
+    if (!hasPerm(userId, 'channelPost')) return deny();
+    const st = userStates.get(userId);
+    if (!st || !st.data) return showChannelPostHome(chatId, userId, msgId);
+    const draft = { ...st.data };
+    userStates.delete(userId);
+
+    const targets = (DB.channelPost.channels || []).filter((c) => draft.selectedIds.includes(c.id));
+    let chOk = 0;
+    const chFail = [];
+    for (const ch of targets) {
+      try {
+        await sendChannelPostToChat(ch.chatId, draft);
+        chOk++;
+      } catch (err) {
+        chFail.push(`${ch.title} (${err.message})`);
+      }
+    }
+
+    let bcText = '';
+    if (draft.alsoBroadcast) {
+      const ids = Object.keys(DB.users).filter((id) => !DB.users[id].banned);
+      await tgCall('sendMessage', {
+        chat_id: chatId,
+        text: `🚀 চ্যানেলে পোস্ট সম্পন্ন (${chOk}/${targets.length})। এখন ${ids.length} জন বট ইউজারের কাছে পাঠানো হচ্ছে...`,
+      }).catch(() => {});
+      const { sentOk, failed } = await fastBroadcast(ids, (uid) => sendChannelPostToChat(uid, draft));
+      bcText = `\n🤖 বট ব্রডকাস্ট: সফল <b>${sentOk}</b> · ব্যর্থ <b>${failed}</b>`;
+    }
+
+    const errNote = chFail.length ? `\n⚠️ ব্যর্থ চ্যানেল:\n• ${chFail.map(esc).join('\n• ')}` : '';
+    return sendOrEdit(
+      chatId,
+      draft.alsoBroadcast ? null : msgId,
+      `✅ <b>পোস্ট পাবলিশ সম্পন্ন!</b>\n━━━━━━━━━━━━━━━━━━━━\n📺 চ্যানেল সফল: <b>${chOk}/${targets.length}</b>${bcText}${errNote}`,
+      {
+        inline_keyboard: [
+          [{ text: '📣 আরেকটি পোস্ট করুন', callback_data: 'adm_cp_new', style: 'success' }],
+          [{ text: '⬅️ চ্যানেল পোস্ট মেনু', callback_data: 'adm_cp', style: 'danger' }],
+        ],
+      }
+    );
   }
 
   /* --- ORDERS & PAYMENT APPROVAL --- */
@@ -2952,11 +3903,138 @@ async function handleMessage(msg) {
         supportReply: true,
         viewStats: false,
         manageUsers: false,
+        channelPost: false,
       },
     };
     scheduleSave();
     userStates.delete(userId);
     return showAdminManagerEdit(chatId, userId, uid, null);
+  }
+
+  /* --- CHANNEL POST FSM STEPS --- */
+  if (st.step === 'adm_cp_addch') {
+    if (!hasPerm(userId, 'channelPost')) return;
+    let rawId = '';
+    let title = '';
+    if (msg.forward_origin && msg.forward_origin.type === 'channel' && msg.forward_origin.chat) {
+      rawId = String(msg.forward_origin.chat.id);
+      title = msg.forward_origin.chat.title || rawId;
+    } else if (msg.forward_from_chat && msg.forward_from_chat.type === 'channel') {
+      rawId = String(msg.forward_from_chat.id);
+      title = msg.forward_from_chat.title || rawId;
+    } else {
+      rawId = text.trim();
+      if (!rawId.startsWith('@') && !/^-?\d+$/.test(rawId)) {
+        return tgCall('sendMessage', {
+          chat_id: chatId,
+          text: '⚠️ সঠিক @username অথবা -100... Chat ID দিন, অথবা চ্যানেল থেকে একটি মেসেজ ফরোয়ার্ড করুন।',
+        });
+      }
+      title = rawId;
+      try {
+        const info = await tgCall('getChat', { chat_id: rawId });
+        if (info && info.id) rawId = String(info.id);
+        if (info && info.title) title = info.title;
+      } catch (_) {}
+    }
+    DB.channelPost.channels = DB.channelPost.channels || [];
+    if (!DB.channelPost.channels.some((c) => String(c.chatId) === rawId)) {
+      DB.channelPost.channels.push({ id: 'c' + Date.now().toString(36), chatId: rawId, title });
+      scheduleSave();
+    }
+    userStates.delete(userId);
+    return showChannelPostChannels(chatId, userId, null);
+  }
+  if (st.step === 'adm_cp_mbname') {
+    if (!hasPerm(userId, 'channelPost')) return;
+    if (!text) return tgCall('sendMessage', { chat_id: chatId, text: '⚠️ বাটনের নাম লিখুন।' });
+    DB.channelPost.mainButton.text = text;
+    scheduleSave();
+    userStates.delete(userId);
+    return showChannelPostMainBtnEdit(chatId, userId, null);
+  }
+  if (st.step === 'adm_cp_bw_name') {
+    if (!hasPerm(userId, 'channelPost')) return;
+    if (!text) return tgCall('sendMessage', { chat_id: chatId, text: '⚠️ বাটনের নাম লিখুন।' });
+    st.data.text = text;
+    st.step = 'adm_cp_bw_url';
+    return tgCall('sendMessage', {
+      chat_id: chatId,
+      text: `🔗 <b>${esc(text)}</b> বাটনের পারমানেন্ট <b>লিংক</b> পাঠান (<code>https://...</code>):`,
+      parse_mode: 'HTML',
+      reply_markup: { inline_keyboard: [[{ text: '❌ বাতিল', callback_data: 'adm_cp_btns', style: 'danger' }]] },
+    });
+  }
+  if (st.step === 'adm_cp_bw_url') {
+    if (!hasPerm(userId, 'channelPost')) return;
+    const cleanUrl = safeUrl(text);
+    if (!cleanUrl) return tgCall('sendMessage', { chat_id: chatId, text: '⚠️ সঠিক https:// বা http:// লিংক দিন।' });
+    const newBtn = {
+      id: 'b' + Date.now().toString(36),
+      text: st.data.text,
+      url: cleanUrl,
+      style: 'primary',
+      enabled: true,
+    };
+    DB.channelPost.extraButtons = DB.channelPost.extraButtons || [];
+    DB.channelPost.extraButtons.push(newBtn);
+    scheduleSave();
+    userStates.delete(userId);
+    return showChannelPostExtraBtnEdit(chatId, userId, newBtn.id, null);
+  }
+  if (st.step === 'adm_cp_ebname') {
+    if (!hasPerm(userId, 'channelPost')) return;
+    const b = (DB.channelPost.extraButtons || []).find((x) => x.id === st.data.btnId);
+    if (b && text) { b.text = text; scheduleSave(); }
+    userStates.delete(userId);
+    return showChannelPostExtraBtnEdit(chatId, userId, st.data.btnId, null);
+  }
+  if (st.step === 'adm_cp_eburl') {
+    if (!hasPerm(userId, 'channelPost')) return;
+    const cleanUrl = safeUrl(text);
+    if (!cleanUrl) return tgCall('sendMessage', { chat_id: chatId, text: '⚠️ সঠিক https:// বা http:// লিংক দিন।' });
+    const b = (DB.channelPost.extraButtons || []).find((x) => x.id === st.data.btnId);
+    if (b) { b.url = cleanUrl; scheduleSave(); }
+    userStates.delete(userId);
+    return showChannelPostExtraBtnEdit(chatId, userId, st.data.btnId, null);
+  }
+  if (st.step === 'adm_cp_settitle') {
+    if (!hasPerm(userId, 'channelPost')) return;
+    DB.channelPost.customTitle = text;
+    scheduleSave();
+    userStates.delete(userId);
+    return showChannelPostTitleSettings(chatId, userId, null);
+  }
+  if (st.step === 'adm_cpw_link') {
+    if (!hasPerm(userId, 'channelPost')) return;
+    const cleanUrl = safeUrl(text);
+    if (!cleanUrl) return tgCall('sendMessage', { chat_id: chatId, text: '⚠️ সঠিক https:// বা http:// লিংক পাঠান অথবা স্কিপ চাপুন।' });
+    st.data.link = cleanUrl;
+    st.step = 'adm_cpw_media';
+    return showChannelPostWizardStep(chatId, userId, 'adm_cpw_media', null);
+  }
+  if (st.step === 'adm_cpw_media') {
+    if (!hasPerm(userId, 'channelPost')) return;
+    if (Array.isArray(msg.photo) && msg.photo.length) {
+      st.data.mediaType = 'photo';
+      st.data.mediaFileId = msg.photo[msg.photo.length - 1].file_id;
+    } else if (msg.video && msg.video.file_id) {
+      st.data.mediaType = 'video';
+      st.data.mediaFileId = msg.video.file_id;
+    } else {
+      return tgCall('sendMessage', {
+        chat_id: chatId,
+        text: '⚠️ একটি ছবি (Photo) অথবা ভিডিও (Video) পাঠান, অথবা নিচে স্কিপ বাটন চাপুন।',
+      });
+    }
+    st.step = 'adm_cpw_title';
+    return showChannelPostWizardStep(chatId, userId, 'adm_cpw_title', null);
+  }
+  if (st.step === 'adm_cpw_title') {
+    if (!hasPerm(userId, 'channelPost')) return;
+    st.data.title = text;
+    st.step = 'adm_cpw_confirm';
+    return showChannelPostWizardStep(chatId, userId, 'adm_cpw_confirm', null);
   }
 
   if (st.step === 'adm_import_backup' && msg.document) {
@@ -2977,6 +4055,9 @@ async function handleMessage(msg) {
       DB.groups = parsed.groups;
       DB.users = parsed.users || {};
       DB.managers = parsed.managers && typeof parsed.managers === 'object' ? parsed.managers : (DB.managers || {});
+      if (parsed.channelPost && typeof parsed.channelPost === 'object') {
+        DB.channelPost = Object.assign({}, DB.channelPost, parsed.channelPost);
+      }
       DB.orders = Array.isArray(parsed.orders) ? parsed.orders : [];
       DB.orderSeq = Number(parsed.orderSeq) || 1001;
       persistNow();
@@ -3086,6 +4167,7 @@ async function startPolling() {
 
 server.listen(PORT, '0.0.0.0', async () => {
   console.log(`🚀 HTTP server listening on port ${PORT}`);
+  await loadFromFirebase();
   try {
     const me = await tgCall('getMe');
     BOT_USERNAME = me.username || '';
@@ -3120,5 +4202,15 @@ server.listen(PORT, '0.0.0.0', async () => {
   }
 });
 
-process.on('SIGINT', () => { persistNow(); process.exit(0); });
-process.on('SIGTERM', () => { persistNow(); process.exit(0); });
+async function gracefulShutdown() {
+  clearTimeout(saveTimer);
+  clearTimeout(fbSaveTimer);
+  persistLocalNow();
+  if (FIREBASE_CRED && FIREBASE_DB_URL && fbReady) {
+    await saveToFirebaseNow().catch(() => {});
+  }
+  process.exit(0);
+}
+
+process.on('SIGINT', () => { gracefulShutdown(); });
+process.on('SIGTERM', () => { gracefulShutdown(); });
