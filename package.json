@@ -1,0 +1,13 @@
+{
+  "name": "premium-group-sales-bot",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Premium Telegram Group Selling Bot with BD Payment, Binance Pay, Referral System, Live Support & Full Admin Panel (Render + GitHub Ready)",
+  "main": "bot.js",
+  "scripts": {
+    "start": "node bot.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
