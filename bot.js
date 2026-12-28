@@ -185,6 +185,8 @@ function createDefaultDB() {
       autoBroadcastSale: true,
       autoPostReviewChannel: true,
       postScreenshotWithSpoiler: false,
+      autoApprovePayments: false,
+      smsSecret: String(process.env.SMS_WEBHOOK_SECRET || '').trim() || crypto.randomBytes(16).toString('hex'),
       forceJoinEnabled: false,
       forceJoinChannel: '',
       referralTarget: 10,
@@ -332,6 +334,7 @@ function createDefaultDB() {
       customTitle: '',
       titleLinkEnabled: true,
     },
+    incomingSms: [], // [{ trxId, method, amount, sender, receivedAt, used, usedOrderId }]
     supportMap: {}, // adminMsgId -> userId (for direct reply routing)
   };
 }
@@ -340,8 +343,12 @@ function mergeDBWithDefaults(raw) {
   const defaults = createDefaultDB();
   if (!raw || typeof raw !== 'object') return defaults;
   const rawCp = raw.channelPost && typeof raw.channelPost === 'object' ? raw.channelPost : {};
+  const mergedSettings = Object.assign({}, defaults.settings, raw.settings || {});
+  if (!mergedSettings.smsSecret) {
+    mergedSettings.smsSecret = defaults.settings.smsSecret;
+  }
   return {
-    settings: Object.assign({}, defaults.settings, raw.settings || {}),
+    settings: mergedSettings,
     paymentMethods: Object.assign({}, defaults.paymentMethods, raw.paymentMethods || {}),
     groups: Array.isArray(raw.groups) ? raw.groups : defaults.groups,
     users: raw.users && typeof raw.users === 'object' ? raw.users : {},
@@ -355,6 +362,7 @@ function mergeDBWithDefaults(raw) {
       customTitle: typeof rawCp.customTitle === 'string' ? rawCp.customTitle : '',
       titleLinkEnabled: rawCp.titleLinkEnabled !== false,
     },
+    incomingSms: Array.isArray(raw.incomingSms) ? raw.incomingSms : [],
     supportMap: raw.supportMap && typeof raw.supportMap === 'object' ? raw.supportMap : {},
   };
 }
@@ -1486,6 +1494,7 @@ async function showAdminPending(chatId, userId, messageId) {
 async function sendOrderReviewCard(adminChatId, order) {
   const curr = order.currency === 'USDT' ? `$${order.amount} USDT` : order.currency === 'REF' ? 'Free (Referral)' : `${order.amount} BDT`;
   const proofLabel = order.proofType === 'last4' ? 'শেষ ৪ ডিজিট' : 'TrxID';
+  const autoNoteBlock = order.autoNote ? `\n━━━━━━━━━━━━━━━━━━━━\n${order.autoNote}` : '';
   const caption =
     `🔔 <b>নতুন পেমেন্ট রিভিউ (#${order.id})</b>\n` +
     `━━━━━━━━━━━━━━━━━━━━\n` +
@@ -1497,7 +1506,7 @@ async function sendOrderReviewCard(adminChatId, order) {
     `💰 পরিমাণ: <b>${esc(curr)}</b>\n` +
     `🧾 ${proofLabel}: <code>${esc(order.trxId)}</code>\n` +
     `📌 স্ট্যাটাস: <b>${order.status.toUpperCase()}</b>\n` +
-    `🕒 সময়: ${fmtDate(order.createdAt)}`;
+    `🕒 সময়: ${fmtDate(order.createdAt)}${autoNoteBlock}`;
 
   const kb = {
     inline_keyboard:
@@ -1602,13 +1611,214 @@ async function showAdminPayments(chatId, userId, messageId) {
       callback_data: `adm_p:${m.id}`,
     },
   ]);
+  rows.push([
+    {
+      text: DB.settings.autoApprovePayments ? '⚡ অটো-অ্যাপ্রুভ সেটিংস (🟢 চালু)' : '⚡ অটো-অ্যাপ্রুভ সেটিংস (⚪ বন্ধ)',
+      callback_data: 'adm_auto_pay',
+      style: DB.settings.autoApprovePayments ? 'success' : 'primary',
+    },
+  ]);
   rows.push([{ text: '⬅️ ব্যাক', callback_data: 'adm' }]);
   return sendOrEdit(
     chatId,
     messageId,
-    '💳 <b>পেমেন্ট মেথড সেটিংস</b>\n━━━━━━━━━━━━━━━━━━━━\nনাম্বার বা নির্দেশনা পরিবর্তন করতে সিলেক্ট করুন:',
+    '💳 <b>পেমেন্ট মেথড সেটিংস</b>\n━━━━━━━━━━━━━━━━━━━━\nনাম্বার, নির্দেশনা অথবা অটো-অ্যাপ্রুভ সেটিংস পরিবর্তন করুন:',
     { inline_keyboard: rows }
   );
+}
+
+/* =========================================================
+   6C. SMS FORWARDER AUTO-APPROVE HELPERS (bKash/Nagad/Rocket)
+   ========================================================= */
+function getSmsSecretValue() {
+  return String(process.env.SMS_WEBHOOK_SECRET || DB.settings.smsSecret || '').trim();
+}
+
+function verifySmsSecret(headerVal) {
+  const expected = getSmsSecretValue();
+  if (!expected || !headerVal) return false;
+  const cleaned = String(headerVal).replace(/^Bearer\s+/i, '').trim();
+  const a = Buffer.from(cleaned);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function parseMfsSms(senderRaw, bodyRaw) {
+  const sender = String(senderRaw || '').trim();
+  const senderUp = sender.toUpperCase();
+  const body = String(bodyRaw || '').trim();
+  if (!body) return null;
+
+  let method = '';
+  if (senderUp.includes('BKASH')) method = 'bkash';
+  else if (senderUp.includes('NAGAD')) method = 'nagad';
+  else if (senderUp.includes('16216') || senderUp.includes('ROCKET') || senderUp.includes('DBBL')) method = 'rocket';
+  else if (senderUp.includes('UPAY')) method = 'upay';
+  else return null; // Reject unknown/untrusted SMS senders
+
+  // Reject outgoing / non-incoming payment SMS strictly
+  const lower = body.toLowerCase();
+  const isOutgoing =
+    /\b(you have sent|send money to|cash[\s-]*out|mobile recharge|payment\s+tk|withdrawn|debited|paid to)\b/.test(lower);
+  const isIncoming =
+    /\b(received|cash[\s-]*in|money received|credited|deposited)\b/.test(lower);
+  if (!isIncoming || isOutgoing) return null;
+
+  // Extract TrxID / TxnID / TxnId
+  const trxMatch = body.match(/(?:trx\s*id|txnid|txn\s*id|trans(?:action)?\s*id)\s*[:#-]?\s*([A-Z0-9]{6,20})/i);
+  if (!trxMatch) return null;
+  const trxId = trxMatch[1].toUpperCase();
+
+  // Extract received amount (ignore Fee / Balance amounts!)
+  let amount = NaN;
+  const amtPatterns = [
+    /(?:amount|received|cash[\s-]*in)\s*[:#-]?\s*(?:tk\.?|bdt)\s*([\d,]+(?:\.\d{1,2})?)/i,
+    /(?:tk\.?|bdt)\s*([\d,]+(?:\.\d{1,2})?)\s*(?:received|from|credited)/i,
+    /(?:tk\.?|bdt)\s*([\d,]+(?:\.\d{1,2})?)/i,
+  ];
+  for (const re of amtPatterns) {
+    const m = body.match(re);
+    if (m) {
+      const parsed = Number(m[1].replace(/,/g, ''));
+      if (Number.isFinite(parsed) && parsed > 0) {
+        amount = parsed;
+        break;
+      }
+    }
+  }
+  if (!Number.isFinite(amount) || amount <= 0) return null;
+
+  return { method, trxId, amount, sender };
+}
+
+function getSmsAppFile() {
+  const apkPath = path.resolve(process.cwd(), process.env.SMS_APP_APK_PATH || './downloads/sms-forwarder.apk');
+  if (fs.existsSync(apkPath)) {
+    return { path: apkPath, name: 'AutoPay-SMS-Forwarder.apk', mime: 'application/vnd.android.package-archive', isApk: true };
+  }
+  const zipPath = path.resolve(process.cwd(), './downloads/sms-forwarder-app.zip');
+  if (fs.existsSync(zipPath)) {
+    return { path: zipPath, name: 'sms-forwarder-app.zip', mime: 'application/zip', isApk: false };
+  }
+  return null;
+}
+
+async function approveOrderAutomatically(order, smsRecord) {
+  const group = DB.groups.find((g) => g.id === order.groupId);
+  const link = await generateInviteLink(group);
+  order.status = 'approved';
+  order.approvedAt = Date.now();
+  order.deliveredLink = link;
+  order.removed = false;
+  order.autoApproved = true;
+  if (smsRecord) {
+    smsRecord.used = true;
+    smsRecord.usedOrderId = order.id;
+  }
+  scheduleSave();
+
+  const buyerLang = getLang(order.userId);
+  await tgCall('sendMessage', {
+    chat_id: order.userId,
+    text:
+      buyerLang === 'en'
+        ? `⚡ <b>Payment Auto-Approved! (#${order.id})</b>\n━━━━━━━━━━━━━━━━━━━━\n👑 Group: <b>${esc(order.groupName)}</b>\n🧾 TrxID: <code>${esc(order.trxId)}</code>\n💰 Amount: <b>${order.amount} BDT</b>\n✅ Verified automatically! Tap below to join now:`
+        : `⚡ <b>অভিনন্দন! আপনার পেমেন্ট অটো-অ্যাপ্রুভ হয়েছে! (#${order.id})</b>\n━━━━━━━━━━━━━━━━━━━━\n👑 গ্রুপ: <b>${esc(order.groupName)}</b>\n🧾 TrxID: <code>${esc(order.trxId)}</code>\n💰 পরিমাণ: <b>${order.amount} BDT</b>\n✅ SMS-এর সাথে মিলিয়ে অটো ভেরিফাই করা হয়েছে! নিচের বাটনে ক্লিক করে এখনই জয়েন করুন:`,
+    parse_mode: 'HTML',
+    reply_markup: {
+      inline_keyboard: [
+        ...(link ? [[{ text: buyerLang === 'en' ? '🚀 Join Premium Group' : '🚀 প্রিমিয়াম গ্রুপে জয়েন করুন', url: link, style: 'success' }]] : []),
+        [{ text: buyerLang === 'en' ? '🛍 My Purchases' : '🛍 আমার কেনাকাটা', callback_data: 'my_purchases', style: 'primary' }],
+      ],
+    },
+  }).catch(() => {});
+
+  // Notify admins/managers
+  const note =
+    `⚡ <b>অটো-অ্যাপ্রুভ সম্পন্ন (#${order.id})</b>\n` +
+    `👤 ${esc(order.userName)} (<code>${esc(order.userId)}</code>)\n` +
+    `👑 ${esc(order.groupName)} · ${esc(order.methodName)}\n` +
+    `💰 <b>${order.amount} BDT</b> · TrxID: <code>${esc(order.trxId)}</code>`;
+  for (const admId of getStaffIds('approvePayments')) {
+    await tgCall('sendMessage', { chat_id: admId, text: note, parse_mode: 'HTML' }).catch(() => {});
+  }
+
+  announceSale(order).catch(() => {});
+}
+
+async function evaluateAutoApprove(order) {
+  if (!DB.settings.autoApprovePayments) return { handled: false, reason: 'disabled' };
+  if (order.proofType !== 'trx' || order.currency !== 'BDT') {
+    return { handled: false, reason: 'not_mfs_trx' };
+  }
+  const smsList = DB.incomingSms || [];
+  const sms = smsList.find((s) => String(s.trxId || '').toUpperCase() === order.trxId);
+  if (!sms) {
+    order.autoNote = 'ℹ️ <b>এখনো ম্যাচিং SMS পাওয়া যায়নি</b> — SMS এলে অটো চেক হবে বা ম্যানুয়ালি যাচাই করুন।';
+    return { handled: false, reason: 'no_sms' };
+  }
+  if (sms.used && sms.usedOrderId !== order.id) {
+    order.autoNote = `🚨 <b>সতর্কতা:</b> এই TrxID SMS টি আগেই অর্ডার #${sms.usedOrderId}-এ ব্যবহার হয়েছে!`;
+    return { handled: false, reason: 'sms_used', warning: true };
+  }
+  if (sms.method !== order.methodId) {
+    order.autoNote = `⚠️ <b>সতর্কতা: মাধ্যম মেলেনি!</b> SMS এসেছে <b>${esc(sms.method.toUpperCase())}</b> থেকে, ইউজার সিলেক্ট করেছে <b>${esc(order.methodId.toUpperCase())}</b>।`;
+    return { handled: false, reason: 'method_mismatch', warning: true };
+  }
+  const diff = Number((Number(sms.amount) - Number(order.amount)).toFixed(2));
+  if (Math.abs(diff) >= 0.01) {
+    const dir = diff < 0 ? `${Math.abs(diff)}৳ কম` : `${diff}৳ বেশি`;
+    order.autoNote = `⚠️ <b>সতর্কতা: টাকার পরিমাণ মেলেনি!</b>\nSMS-এ এসেছে: <b>${sms.amount} ৳</b>\nনির্ধারিত দাম: <b>${order.amount} ৳</b> (${dir})`;
+    return { handled: false, reason: 'amount_mismatch', warning: true, smsAmount: sms.amount, diff };
+  }
+  await approveOrderAutomatically(order, sms);
+  return { handled: true, reason: 'approved' };
+}
+
+async function showAdminAutoApprove(chatId, userId, messageId) {
+  if (!hasPerm(userId, 'managePayments')) return;
+  const enabled = Boolean(DB.settings.autoApprovePayments);
+  const webhookUrl = RAW_WEBHOOK_URL ? `${RAW_WEBHOOK_URL}/api/sms-verify` : 'https://YOUR-RENDER-URL.onrender.com/api/sms-verify';
+  const secret = getSmsSecretValue();
+  const smsList = DB.incomingSms || [];
+  const unusedCount = smsList.filter((s) => !s.used).length;
+  const recent = smsList.slice(-5).reverse();
+  const recentText = recent.length
+    ? recent
+        .map((s) => `• ${s.used ? '✅' : '⏳'} <b>${esc(s.method.toUpperCase())}</b> · ${s.amount}৳ · <code>${esc(s.trxId)}</code>`)
+        .join('\n')
+    : '<i>এখনো কোনো পেমেন্ট SMS আসেনি।</i>';
+  const appFile = getSmsAppFile();
+  const envLocked = Boolean(process.env.SMS_WEBHOOK_SECRET);
+
+  const text =
+    `⚡ <b>অটো পেমেন্ট অ্যাপ্রুভ (bKash / Nagad / Rocket)</b>\n` +
+    `━━━━━━━━━━━━━━━━━━━━\n` +
+    `📌 স্ট্যাটাস: <b>${enabled ? '🟢 চালু আছে' : '⚪ বন্ধ আছে'}</b>\n` +
+    `📥 মোট SMS: <b>${smsList.length}</b> (অব্যবহৃত: <b>${unusedCount}</b>)\n\n` +
+    `🔗 <b>Webhook URL:</b>\n<code>${esc(webhookUrl)}</code>\n\n` +
+    `🔑 <b>Secret Key (x-sms-secret):</b>\n<code>${esc(secret)}</code>\n` +
+    (envLocked ? '<i>(Render ENV থেকে লক করা আছে)</i>\n' : '') +
+    `\n📦 অ্যাপ ফাইল: <b>${appFile ? esc(appFile.name) : 'পাওয়া যায়নি'}</b>\n` +
+    `━━━━━━━━━━━━━━━━━━━━\n` +
+    `<b>সাম্প্রতিক SMS:</b>\n${recentText}`;
+
+  const rows = [
+    [
+      {
+        text: enabled ? '⏸ অটো-অ্যাপ্রুভ বন্ধ করুন' : '▶️ অটো-অ্যাপ্রুভ চালু করুন',
+        callback_data: 'adm_auto_tog',
+        style: enabled ? 'danger' : 'success',
+      },
+    ],
+    [{ text: appFile && appFile.isApk ? '📲 APK ডাউনলোড করুন' : '📥 অ্যাপ ফাইল ডাউনলোড (ZIP)', callback_data: 'adm_auto_dl', style: 'success' }],
+  ];
+  if (!envLocked) {
+    rows.push([{ text: '🔄 নতুন Secret Key তৈরি করুন', callback_data: 'adm_auto_rot', style: 'primary' }]);
+  }
+  rows.push([{ text: '⬅️ ব্যাক', callback_data: 'adm_payments', style: 'danger' }]);
+  return sendOrEdit(chatId, messageId, text, { inline_keyboard: rows });
 }
 
 async function showAdminPaymentEdit(chatId, userId, methodId, messageId) {
@@ -2858,7 +3068,58 @@ async function handleCallback(cb) {
     });
   }
 
-  /* --- PAYMENT SETTINGS --- */
+  /* --- PAYMENT SETTINGS & AUTO-APPROVE --- */
+  if (data === 'adm_auto_pay') {
+    if (!hasPerm(userId, 'managePayments')) return deny();
+    return showAdminAutoApprove(chatId, userId, msgId);
+  }
+  if (data === 'adm_auto_tog') {
+    if (!hasPerm(userId, 'managePayments')) return deny();
+    DB.settings.autoApprovePayments = !DB.settings.autoApprovePayments;
+    scheduleSave();
+    return showAdminAutoApprove(chatId, userId, msgId);
+  }
+  if (data === 'adm_auto_rot') {
+    if (!hasPerm(userId, 'managePayments')) return deny();
+    if (!process.env.SMS_WEBHOOK_SECRET) {
+      DB.settings.smsSecret = crypto.randomBytes(16).toString('hex');
+      scheduleSave();
+    }
+    return showAdminAutoApprove(chatId, userId, msgId);
+  }
+  if (data === 'adm_auto_dl') {
+    if (!hasPerm(userId, 'managePayments')) return deny();
+    const appFile = getSmsAppFile();
+    if (!appFile) {
+      return tgCall('sendMessage', {
+        chat_id: chatId,
+        text: '⚠️ অ্যাপ ফাইল এখনো আপলোড করা হয়নি। `telegram-bot/downloads/` ফোল্ডারে `sms-forwarder.apk` অথবা `sms-forwarder-app.zip` রাখুন।',
+      });
+    }
+    try {
+      const fileBuf = fs.readFileSync(appFile.path);
+      const boundary = '----SmsAppDL' + Date.now();
+      const caption = appFile.isApk
+        ? '📲 AutoPay SMS Forwarder (Android APK) — ইনস্টল করে Webhook URL ও Secret Key বসিয়ে নিন।'
+        : '📦 AutoPay SMS Forwarder (Complete Android Project + GitHub Auto-APK Workflow)। GitHub Actions থেকে ১ ক্লিকে APK তৈরি করে নিন!';
+      const body = Buffer.concat([
+        Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n${chatId}\r\n`),
+        Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="caption"\r\n\r\n${caption}\r\n`),
+        Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="document"; filename="${appFile.name}"\r\nContent-Type: ${appFile.mime}\r\n\r\n`),
+        fileBuf,
+        Buffer.from(`\r\n--${boundary}--\r\n`),
+      ]);
+      await fetch(`${API_BASE}/sendDocument`, {
+        method: 'POST',
+        headers: { 'Content-Type': `multipart/form-data; boundary=${boundary}` },
+        body,
+      });
+    } catch (err) {
+      return tgCall('sendMessage', { chat_id: chatId, text: `❌ ফাইল পাঠাতে সমস্যা হয়েছে: ${err.message}` });
+    }
+    return;
+  }
+
   if (data.startsWith('adm_p:')) {
     if (!hasPerm(userId, 'managePayments')) return deny();
     return showAdminPaymentEdit(chatId, userId, data.slice(6), msgId);
@@ -3473,12 +3734,21 @@ async function createAndSubmitOrder(chatId, user, groupId, methodId, screenshotF
   scheduleSave();
   userStates.delete(user.id);
 
+  // Try automatic SMS verification & approval when enabled
+  const autoRes = await evaluateAutoApprove(order);
+  if (autoRes.handled) return;
+
   const proofLabel = isLast4 ? (isEn ? 'Last 4 Digits' : 'শেষ ৪ ডিজিট') : 'TrxID';
+  const warnText = autoRes.warning
+    ? (isEn
+        ? '\n\n⚠️ <b>Notice:</b> Your TrxID was found, but the amount/method did not match exactly. Our Admin will verify it manually.'
+        : '\n\n⚠️ <b>সতর্কতা:</b> আপনার TrxID পাওয়া গেছে, তবে টাকার পরিমাণ বা মাধ্যম ঠিকমতো মেলেনি! কম বা বেশি পাঠালে অটো-অ্যাপ্রুভ হয় না — এডমিন ম্যানুয়ালি যাচাই করবেন।')
+    : '';
   await tgCall('sendMessage', {
     chat_id: chatId,
     text: isEn
-      ? `✅ <b>Payment Submitted! (#${order.id})</b>\n━━━━━━━━━━━━━━━━━━━━\n👑 Group: <b>${esc(order.groupName)}</b>\n🧾 ${proofLabel}: <code>${esc(order.trxId)}</code>\n⏳ Your payment is under review. You will get the invite link right after approval!`
-      : `✅ <b>পেমেন্ট সফলভাবে জমা হয়েছে! (#${order.id})</b>\n━━━━━━━━━━━━━━━━━━━━\n👑 গ্রুপ: <b>${esc(order.groupName)}</b>\n🧾 ${proofLabel}: <code>${esc(order.trxId)}</code>\n⏳ আপনার পেমেন্ট এডমিন রিভিউয়ের জন্য পাঠানো হয়েছে। যাচাই সম্পন্ন হলেই গ্রুপের ইনভাইট লিংক পেয়ে যাবেন!`,
+      ? `✅ <b>Payment Submitted! (#${order.id})</b>\n━━━━━━━━━━━━━━━━━━━━\n👑 Group: <b>${esc(order.groupName)}</b>\n🧾 ${proofLabel}: <code>${esc(order.trxId)}</code>\n⏳ Your payment is under review. You will get the invite link right after approval!${warnText}`
+      : `✅ <b>পেমেন্ট সফলভাবে জমা হয়েছে! (#${order.id})</b>\n━━━━━━━━━━━━━━━━━━━━\n👑 গ্রুপ: <b>${esc(order.groupName)}</b>\n🧾 ${proofLabel}: <code>${esc(order.trxId)}</code>\n⏳ আপনার পেমেন্ট এডমিন রিভিউয়ের জন্য পাঠানো হয়েছে। যাচাই সম্পন্ন হলেই গ্রুপের ইনভাইট লিংক পেয়ে যাবেন!${warnText}`,
     parse_mode: 'HTML',
     reply_markup: {
       inline_keyboard: [
@@ -4058,6 +4328,9 @@ async function handleMessage(msg) {
       if (parsed.channelPost && typeof parsed.channelPost === 'object') {
         DB.channelPost = Object.assign({}, DB.channelPost, parsed.channelPost);
       }
+      if (Array.isArray(parsed.incomingSms)) {
+        DB.incomingSms = parsed.incomingSms;
+      }
       DB.orders = Array.isArray(parsed.orders) ? parsed.orders : [];
       DB.orderSeq = Number(parsed.orderSeq) || 1001;
       persistNow();
@@ -4130,6 +4403,84 @@ const server = http.createServer((req, res) => {
         const update = JSON.parse(Buffer.concat(chunks).toString('utf8'));
         processUpdate(update);
       } catch (_) {}
+    });
+    return;
+  }
+
+  if (req.method === 'POST' && urlPath === '/api/sms-verify') {
+    const providedSecret = req.headers['x-sms-secret'] || req.headers['authorization'];
+    if (!verifySmsSecret(providedSecret)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ ok: false, error: 'Unauthorized' }));
+    }
+    const chunks = [];
+    let total = 0;
+    req.on('data', (chunk) => {
+      total += chunk.length;
+      if (total > 128 * 1024) {
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', async () => {
+      try {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        const sender = String(body.sender || body.from || '').trim();
+        const message = String(body.message || body.text || body.body || '').trim();
+        if (message === 'TEST_PING') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ ok: true, ping: true }));
+        }
+        const parsed = parseMfsSms(sender, message);
+        if (!parsed) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ ok: true, ignored: true }));
+        }
+        DB.incomingSms = DB.incomingSms || [];
+        const exists = DB.incomingSms.find((s) => s.trxId === parsed.trxId);
+        if (exists) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ ok: true, duplicate: true }));
+        }
+        const record = {
+          trxId: parsed.trxId,
+          method: parsed.method,
+          amount: parsed.amount,
+          sender: parsed.sender,
+          receivedAt: Number(body.receivedAt) || Date.now(),
+          used: false,
+          usedOrderId: null,
+        };
+        DB.incomingSms.push(record);
+        if (DB.incomingSms.length > 300) {
+          DB.incomingSms = DB.incomingSms.slice(-300);
+        }
+        scheduleSave();
+
+        // Check if any pending order was already waiting for this exact TrxID
+        let matchedOrder = null;
+        if (DB.settings.autoApprovePayments) {
+          const pending = DB.orders.find(
+            (o) => o.status === 'pending' && o.proofType === 'trx' && o.trxId === record.trxId
+          );
+          if (pending) {
+            const result = await evaluateAutoApprove(pending);
+            matchedOrder = { orderId: pending.id, result: result.reason };
+            if (result.warning) {
+              for (const admId of getStaffIds('approvePayments')) {
+                await sendOrderReviewCard(admId, pending).catch(() => {});
+              }
+            }
+          }
+        }
+
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ ok: true, stored: true, trxId: record.trxId, matchedOrder }));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ ok: false, error: 'Invalid JSON payload' }));
+      }
     });
     return;
   }
