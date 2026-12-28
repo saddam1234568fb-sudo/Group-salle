@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: premium-group-sales-bot
+    runtime: node
+    plan: free
+    buildCommand: echo "No external build dependencies required"
+    startCommand: node bot.js
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: ADMIN_ID
+        sync: false
+      - key: WEBHOOK_SECRET
+        generateValue: true
+      - key: USE_POLLING
+        value: "false"
+      - key: DATA_FILE
+        value: "./data/bot-db.json"
