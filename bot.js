@@ -136,6 +136,7 @@ function createDefaultDB() {
     settings: {
       brandName: 'VIP Premium Store',
       welcomeBanner: '',
+      welcomePrefixMode: 'hello', // 'hello' | 'hey' | 'off'
       welcomeBn:
         '✨ <b>স্বাগতম, {name}!</b>\n' +
         '━━━━━━━━━━━━━━━━━━━━\n' +
@@ -282,6 +283,25 @@ function createDefaultDB() {
           '• Open Binance app and go to <b>Pay → Send</b>.\n' +
           '• Send the exact <b>USDT</b> amount to the Pay ID above.\n' +
           '• Submit the <b>Screenshot</b> and <b>Order ID / TrxID</b>.',
+        enabled: true,
+      },
+      india_qr: {
+        id: 'india_qr',
+        nameBn: 'QR পেমেন্ট',
+        nameEn: 'QR Payment',
+        emoji: '📱',
+        typeLabel: 'India UPI / QR Code',
+        currency: 'INR',
+        number: 'yourname@upi',
+        qrPhoto: '',
+        instructionsBn:
+          '• উপরের <b>QR কোডটি</b> স্ক্যান করে অথবা <b>UPI ID</b>-তে পেমেন্ট করুন।\n' +
+          '• PhonePe / Google Pay / Paytm দিয়ে পেমেন্ট করতে পারবেন।\n' +
+          '• টাকা পাঠানোর পর <b>স্ক্রিনশট</b> এবং <b>UTR / TrxID</b> পাঠান।',
+        instructionsEn:
+          '• Scan the <b>QR code</b> above or pay to the <b>UPI ID</b>.\n' +
+          '• Supports PhonePe, Google Pay & Paytm.\n' +
+          '• Submit your <b>Screenshot</b> and <b>UTR / TrxID</b>.',
         enabled: true,
       },
     },
@@ -647,7 +667,7 @@ async function fastBroadcast(userIds, sendFn) {
 async function announceSale(order) {
   const isManual = order.methodId === 'manual';
   const isRef = order.methodId === 'referral';
-  const curr = isRef ? 'Free (Referral)' : isManual ? 'VIP Grant' : order.currency === 'USDT' ? `$${order.amount} USDT` : `${order.amount} BDT`;
+  const curr = isRef ? 'Free (Referral)' : isManual ? 'VIP Grant' : order.currency === 'USDT' ? `$${order.amount} USDT` : order.currency === 'INR' ? `${order.amount} BDT (India QR)` : `${order.amount} BDT`;
   const maskedBuyer = maskBuyerName(order.userName);
   const maskedTrx = isManual || isRef ? 'HIDDEN' : maskTrxId(order.trxId, order.proofType);
 
@@ -1058,13 +1078,28 @@ function mainMenuKeyboard(userId) {
 }
 
 function formatWelcomeText(user) {
-  const template = user.lang === 'en' ? DB.settings.welcomeEn : DB.settings.welcomeBn;
-  return template
-    .replace(/\{name\}/g, esc(user.name))
-    .replace(/\{id\}/g, esc(user.id))
-    .replace(/\{username\}/g, user.username ? `@${esc(user.username)}` : 'N/A')
-    .replace(/\{referrals\}/g, String(user.referrals || 0))
-    .replace(/\{balance\}/g, String(user.refBalance || 0));
+  const isEn = user.lang === 'en';
+  const template = String((isEn ? DB.settings.welcomeEn : DB.settings.welcomeBn) || '');
+  const fullName = String(user.name || 'User').trim() || 'User';
+  const firstName = fullName.split(/\s+/)[0] || fullName;
+  const hasNameTag = /\{(name|first_name|full_name)\}/i.test(template);
+
+  let rendered = template
+    .replace(/\{first_name\}/gi, esc(firstName))
+    .replace(/\{full_name\}/gi, esc(fullName))
+    .replace(/\{name\}/gi, esc(fullName))
+    .replace(/\{id\}/gi, esc(user.id))
+    .replace(/\{username\}/gi, user.username ? `@${esc(user.username)}` : 'N/A')
+    .replace(/\{referrals\}/gi, String(user.referrals || 0))
+    .replace(/\{balance\}/gi, String(user.refBalance || 0));
+
+  const mode = DB.settings.welcomePrefixMode || 'hello';
+  if (!hasNameTag && mode !== 'off') {
+    const greetWord =
+      mode === 'hey' ? (isEn ? 'Hey' : 'হেই') : isEn ? 'Hello' : 'হ্যালো';
+    rendered = `👋 <b>${greetWord} ${esc(fullName)}!</b>\n\n${rendered}`;
+  }
+  return rendered;
 }
 
 async function showForceJoinScreen(chatId, userId, messageId) {
@@ -1140,60 +1175,117 @@ async function showGroupList(chatId, userId, messageId) {
   return sendOrEdit(chatId, messageId, text, { inline_keyboard: rows });
 }
 
-async function showPaymentMethods(chatId, userId, groupId, messageId) {
+async function showCountrySelection(chatId, userId, groupId, messageId) {
   userStates.delete(String(userId));
   const isEn = getLang(userId) === 'en';
   const group = DB.groups.find((g) => g.id === groupId && g.active !== false);
   if (!group) return showGroupList(chatId, userId, messageId);
 
-  const enabled = Object.values(DB.paymentMethods).filter((m) => m.enabled);
+  const desc = isEn ? group.descEn || group.descBn : group.descBn || group.descEn;
+  const text = isEn
+    ? `🛍️ <b>You are purchasing:</b>\n` +
+      `━━━━━━━━━━━━━━━━━━━━\n` +
+      `📦 <b>${esc(group.name)}</b>\n` +
+      `💰 <b>Price:</b> <b>${group.priceBdt}৳</b>  |  <b>$${group.priceUsd} USDT</b>\n` +
+      (desc ? `\n${esc(desc)}\n` : '') +
+      `━━━━━━━━━━━━━━━━━━━━\n` +
+      `🌍 <b>Which country's payment system would you like to use to purchase this group?</b>\n\n` +
+      `Select your payment country below 👇`
+    : `🛍️ <b>আপনি কিনতে চাচ্ছেন:</b>\n` +
+      `━━━━━━━━━━━━━━━━━━━━\n` +
+      `📦 <b>${esc(group.name)}</b>\n` +
+      `💰 <b>দাম:</b> <b>${group.priceBdt}৳</b>  |  <b>$${group.priceUsd} USDT</b>\n` +
+      (desc ? `\n${esc(desc)}\n` : '') +
+      `━━━━━━━━━━━━━━━━━━━━\n` +
+      `🌍 <b>আপনি কোন দেশের পেমেন্ট সিস্টেম ব্যবহার করে টাকা পাঠিয়ে গ্রুপটি কিনতে চান?</b>\n\n` +
+      `নিচে আপনার পেমেন্ট দেশ সিলেক্ট করুন 👇`;
+
+  const kb = {
+    inline_keyboard: [
+      [
+        { text: isEn ? '🇧🇩 Bangladesh' : '🇧🇩 বাংলাদেশ', callback_data: `ctry:${group.id}:bd`, style: 'success' },
+        { text: isEn ? '🇮🇳 India' : '🇮🇳 ইন্ডিয়া', callback_data: `ctry:${group.id}:in`, style: 'primary' },
+      ],
+      [{ text: isEn ? '⬅️ Back' : '⬅️ পিছনে', callback_data: 'groups' }],
+    ],
+  };
+  return sendOrEdit(chatId, messageId, text, kb);
+}
+
+async function showPaymentMethods(chatId, userId, groupId, messageId, country = 'bd') {
+  userStates.delete(String(userId));
+  const isEn = getLang(userId) === 'en';
+  const group = DB.groups.find((g) => g.id === groupId && g.active !== false);
+  if (!group) return showGroupList(chatId, userId, messageId);
+
+  const isIndia = country === 'in';
+  const enabled = Object.values(DB.paymentMethods).filter((m) => {
+    if (!m.enabled) return false;
+    if (isIndia) return m.id === 'india_qr' || m.id === 'binance';
+    return m.id !== 'india_qr';
+  });
+
   const methodBtns = [];
   for (let i = 0; i < enabled.length; i += 2) {
     const pair = enabled.slice(i, i + 2).map((m) => ({
       text: `${m.emoji} ${isEn ? m.nameEn : m.nameBn}`,
-      callback_data: `pay:${group.id}:${m.id}`,
+      callback_data: `pay:${group.id}:${m.id}:${isIndia ? 'in' : 'bd'}`,
     }));
     methodBtns.push(pair);
   }
-  methodBtns.push([{ text: isEn ? '⬅️ Back' : '⬅️ ব্যাক', callback_data: 'groups' }]);
+  methodBtns.push([{ text: isEn ? '⬅️ Back' : '⬅️ পিছনে', callback_data: `grp:${group.id}` }]);
 
   const desc = isEn ? group.descEn || group.descBn : group.descBn || group.descEn;
+  const header = isIndia
+    ? `🇮🇳 <b>India Payment</b>\n💳 ${isEn ? 'Select your preferred payment method' : 'আপনার পছন্দের পেমেন্ট মাধ্যম সিলেক্ট করুন'} 👇`
+    : `🇧🇩 <b>Bangladesh Payment</b>\n💳 ${isEn ? 'Select your preferred payment method' : 'আপনার পছন্দের পেমেন্ট মাধ্যম সিলেক্ট করুন'} 👇`;
+
   const text =
-    `👑 <b>${esc(group.name)}</b>\n` +
+    `🛍️ <b>${esc(group.name)}</b>\n` +
     `━━━━━━━━━━━━━━━━━━━━\n` +
     `💰 ${isEn ? 'Price' : 'মূল্য'}: <b>${group.priceBdt} BDT</b>  |  <b>$${group.priceUsd} USDT</b>\n` +
     (desc ? `\n${esc(desc)}\n` : '') +
     `━━━━━━━━━━━━━━━━━━━━\n` +
-    `🇧🇩 <b>Bangladesh Payment</b>\n` +
-    `💳 ${isEn ? 'Select your preferred payment method' : 'আপনার পছন্দের পেমেন্ট মাধ্যম সিলেক্ট করুন'} 👇`;
+    header;
 
   return sendOrEdit(chatId, messageId, text, { inline_keyboard: methodBtns });
 }
 
-async function showPaymentDetails(chatId, userId, groupId, methodId, messageId) {
+async function showPaymentDetails(chatId, userId, groupId, methodId, messageId, country = '') {
   userStates.delete(String(userId));
   const isEn = getLang(userId) === 'en';
   const group = DB.groups.find((g) => g.id === groupId && g.active !== false);
   const method = DB.paymentMethods[methodId];
   if (!group || !method || !method.enabled) return showGroupList(chatId, userId, messageId);
 
+  const isIndiaQr = method.id === 'india_qr';
   const isBinance = method.currency === 'USDT';
-  const priceText = isBinance ? `$${group.priceUsd} USDT` : `${group.priceBdt} BDT`;
+  const backCountry = country === 'in' || isIndiaQr ? 'in' : 'bd';
+  const priceText = isBinance
+    ? `$${group.priceUsd} USDT`
+    : isIndiaQr
+    ? `${group.priceBdt} BDT / $${group.priceUsd} USDT`
+    : `${group.priceBdt} BDT`;
   const instr = isEn ? method.instructionsEn || method.instructionsBn : method.instructionsBn;
+  const idLabel = isBinance
+    ? 'Binance Pay ID'
+    : isIndiaQr
+    ? isEn ? 'UPI ID / Details' : 'UPI ID / ডিটেইলস'
+    : isEn ? 'Personal Number' : 'পার্সোনাল নাম্বার';
 
   const text =
     `${method.emoji} <b>${esc(isEn ? method.nameEn : method.nameBn)} Payment</b>\n` +
     `━━━━━━━━━━━━━━━━━━━━\n` +
-    `👑 ${isEn ? 'Group' : 'গ্রুপ'}: <b>${esc(group.name)}</b>\n` +
+    `📦 ${isEn ? 'Group' : 'গ্রুপ'}: <b>${esc(group.name)}</b>\n` +
     `💰 ${isEn ? 'Amount' : 'পরিমাণ'}: <b>${priceText}</b>\n` +
     `🏷 ${isEn ? 'Account Type' : 'অ্যাকাউন্ট টাইপ'}: <b>${esc(method.typeLabel)}</b>\n\n` +
-    `📋 <b>${isBinance ? 'Binance Pay ID' : isEn ? 'Personal Number' : 'পার্সোনাল নাম্বার'}</b> (Tap to copy):\n` +
+    `📋 <b>${idLabel}</b> (Tap to copy):\n` +
     `<code>${esc(method.number)}</code>\n\n` +
     `📌 <b>${isEn ? 'Instructions' : 'নির্দেশনা'}:</b>\n` +
     `${instr}\n\n` +
     `📎 <b>${isEn ? 'Required to submit' : 'যা যা দিতে হবে'}:</b>\n` +
     `• ${isEn ? 'Payment Screenshot (Photo)' : 'পেমেন্টের স্ক্রিনশট (ছবি)'}\n` +
-    `• ${isEn ? 'TrxID OR last 4 digits of sender number' : 'TrxID অথবা যে নাম্বার থেকে পাঠিয়েছেন তার শেষ ৪ ডিজিট'}\n` +
+    `• ${isIndiaQr ? (isEn ? 'UTR / TrxID' : 'UTR / TrxID নাম্বার') : (isEn ? 'TrxID OR last 4 digits of sender number' : 'TrxID অথবা যে নাম্বার থেকে পাঠিয়েছেন তার শেষ ৪ ডিজিট')}\n` +
     `━━━━━━━━━━━━━━━━━━━━\n` +
     (isEn
       ? '👇 After sending payment, tap <b>I Have Paid</b> below:'
@@ -1201,10 +1293,29 @@ async function showPaymentDetails(chatId, userId, groupId, methodId, messageId) 
 
   const kb = {
     inline_keyboard: [
-      [{ text: isEn ? '✅ I Have Paid' : '✅ টাকা পাঠিয়েছি', callback_data: `paid:${group.id}:${method.id}` }],
-      [{ text: isEn ? '⬅️ Back' : '⬅️ ব্যাক', callback_data: `grp:${group.id}` }],
+      [{ text: isEn ? '✅ I Have Paid' : '✅ টাকা পাঠিয়েছি', callback_data: `paid:${group.id}:${method.id}:${backCountry}` }],
+      [{ text: isEn ? '⬅️ Back' : '⬅️ পিছনে', callback_data: `ctry:${group.id}:${backCountry}` }],
     ],
   };
+
+  if (isIndiaQr) {
+    const qr = String(method.qrPhoto || '').trim();
+    const isValidQr = qr && (safeUrl(qr) || /^[A-Za-z0-9_-]{20,}$/.test(qr));
+    if (isValidQr) {
+      if (messageId) {
+        try { await tgCall('deleteMessage', { chat_id: chatId, message_id: messageId }); } catch (_) {}
+      }
+      try {
+        return await tgCall('sendPhoto', {
+          chat_id: chatId,
+          photo: safeUrl(qr) || qr,
+          caption: text.slice(0, 1020),
+          parse_mode: 'HTML',
+          reply_markup: kb,
+        });
+      } catch (_) {}
+    }
+  }
   return sendOrEdit(chatId, messageId, text, kb);
 }
 
@@ -1271,7 +1382,7 @@ async function showMyPayments(chatId, userId, messageId) {
         .map((o) => {
           const badge =
             o.status === 'approved' ? '✅ Approved' : o.status === 'rejected' ? '❌ Rejected' : '⏳ Pending';
-          const curr = o.currency === 'USDT' ? `$${o.amount} USDT` : `${o.amount} BDT`;
+          const curr = o.currency === 'USDT' ? `$${o.amount} USDT` : o.currency === 'INR' ? `${o.amount} BDT (QR)` : `${o.amount} BDT`;
           return (
             `▸ <b>#${o.id}</b> · ${badge}\n` +
             `   👑 ${esc(o.groupName)}\n` +
@@ -1492,7 +1603,7 @@ async function showAdminPending(chatId, userId, messageId) {
 }
 
 async function sendOrderReviewCard(adminChatId, order) {
-  const curr = order.currency === 'USDT' ? `$${order.amount} USDT` : order.currency === 'REF' ? 'Free (Referral)' : `${order.amount} BDT`;
+  const curr = order.currency === 'USDT' ? `$${order.amount} USDT` : order.currency === 'REF' ? 'Free (Referral)' : order.currency === 'INR' ? `${order.amount} BDT (India QR)` : `${order.amount} BDT`;
   const proofLabel = order.proofType === 'last4' ? 'শেষ ৪ ডিজিট' : 'TrxID';
   const autoNoteBlock = order.autoNote ? `\n━━━━━━━━━━━━━━━━━━━━\n${order.autoNote}` : '';
   const caption =
@@ -1825,38 +1936,54 @@ async function showAdminPaymentEdit(chatId, userId, methodId, messageId) {
   if (!hasPerm(userId, 'managePayments')) return;
   const m = DB.paymentMethods[methodId];
   if (!m) return showAdminPayments(chatId, userId, messageId);
+  const isIndiaQr = m.id === 'india_qr';
   const text =
     `${m.emoji} <b>${esc(m.nameBn)} (${esc(m.nameEn)})</b>\n` +
     `━━━━━━━━━━━━━━━━━━━━\n` +
     `📌 স্ট্যাটাস: <b>${m.enabled ? '🟢 চালু' : '⚪ বন্ধ'}</b>\n` +
-    `📋 নাম্বার / Pay ID: <code>${esc(m.number)}</code>\n` +
+    `📋 ${isIndiaQr ? 'UPI ID / ডিটেইলস' : 'নাম্বার / Pay ID'}: <code>${esc(m.number)}</code>\n` +
+    (isIndiaQr ? `🖼️ QR কোড ছবি: <b>${m.qrPhoto ? '✅ সেট করা আছে' : '⚠️ এখনো সেট করা হয়নি'}</b>\n` : '') +
     `📝 নির্দেশনা:\n${m.instructionsBn}`;
-  const kb = {
-    inline_keyboard: [
-      [
-        { text: '✏️ নাম্বার / ID', callback_data: `adm_pn:${m.id}` },
-        { text: '📝 নির্দেশনা', callback_data: `adm_pi:${m.id}` },
-      ],
-      [{ text: m.enabled ? '⏸ বন্ধ করুন' : '▶️ চালু করুন', callback_data: `adm_ptog:${m.id}` }],
-      [{ text: '⬅️ ব্যাক', callback_data: 'adm_payments' }],
+  const kbRows = [
+    [
+      { text: isIndiaQr ? '✏️ UPI ID / ডিটেইলস' : '✏️ নাম্বার / ID', callback_data: `adm_pn:${m.id}` },
+      { text: '📝 নির্দেশনা', callback_data: `adm_pi:${m.id}` },
     ],
-  };
-  return sendOrEdit(chatId, messageId, text, kb);
+  ];
+  if (isIndiaQr) {
+    kbRows.push([{ text: '🖼️ QR কোড ছবি সেট / আপডেট', callback_data: `adm_pqr:${m.id}`, style: 'success' }]);
+  }
+  kbRows.push([{ text: m.enabled ? '⏸ বন্ধ করুন' : '▶️ চালু করুন', callback_data: `adm_ptog:${m.id}` }]);
+  kbRows.push([{ text: '⬅️ ব্যাক', callback_data: 'adm_payments' }]);
+  return sendOrEdit(chatId, messageId, text, { inline_keyboard: kbRows });
 }
 
 async function showAdminTexts(chatId, userId, messageId) {
   if (!hasPerm(userId, 'manageTexts')) return;
   userStates.delete(String(userId));
+  const mode = DB.settings.welcomePrefixMode || 'hello';
+  const modeLabel =
+    mode === 'hey' ? '👋 হেই {name}' : mode === 'off' ? '⚪ বন্ধ' : '👋 হ্যালো {name}';
   const text =
     '🎨 <b>ওয়েলকাম মেসেজ ও টেক্সট কাস্টমাইজ</b>\n' +
     '━━━━━━━━━━━━━━━━━━━━\n' +
-    'ভ্যারিয়েবল সাপোর্ট: <code>{name}</code>, <code>{id}</code>, <code>{username}</code>, <code>{referrals}</code>, <code>{balance}</code>\n' +
+    `✨ অটো নাম গ্রিটিং: <b>${modeLabel}</b>\n` +
+    '<i>(মেসেজের শুরুতে অটোমেটিক ইউজারের নাম আসবে)</i>\n\n' +
+    'ভ্যারিয়েবল সাপোর্ট:\n' +
+    '• <code>{name}</code> — ইউজারের পুরো নাম\n' +
+    '• <code>{first_name}</code> — শুধু প্রথম নাম\n' +
+    '• <code>{username}</code> · <code>{id}</code> · <code>{referrals}</code> · <code>{balance}</code>\n\n' +
     `ব্যানার ছবি: <b>${DB.settings.welcomeBanner ? '✅ সেট করা আছে' : 'নেই'}</b>`;
   const kb = {
     inline_keyboard: [
       [
         { text: '🇧🇩 ওয়েলকাম (বাংলা)', callback_data: 'adm_t:wbn' },
         { text: '🇬🇧 Welcome (EN)', callback_data: 'adm_t:wen' },
+      ],
+      [
+        { text: `${mode === 'hello' ? '✅ ' : ''}হ্যালো {name}`, callback_data: 'adm_wpref:hello' },
+        { text: `${mode === 'hey' ? '✅ ' : ''}হেই {name}`, callback_data: 'adm_wpref:hey' },
+        { text: `${mode === 'off' ? '✅ ' : ''}অটো বন্ধ`, callback_data: 'adm_wpref:off' },
       ],
       [{ text: '🖼️ ওয়েলকাম ব্যানার ছবি (URL/Photo)', callback_data: 'adm_t:wimg' }],
       [
@@ -2462,28 +2589,33 @@ async function handleCallback(cb) {
   if (data === 'groups') return showGroupList(chatId, userId, msgId);
 
   if (data.startsWith('grp:')) {
-    return showPaymentMethods(chatId, userId, data.slice(4), msgId);
+    return showCountrySelection(chatId, userId, data.slice(4), msgId);
+  }
+  if (data.startsWith('ctry:')) {
+    const [, gid, country] = data.split(':');
+    return showPaymentMethods(chatId, userId, gid, msgId, country === 'in' ? 'in' : 'bd');
   }
   if (data.startsWith('pay:')) {
-    const [, gid, mid] = data.split(':');
-    return showPaymentDetails(chatId, userId, gid, mid, msgId);
+    const [, gid, mid, country] = data.split(':');
+    return showPaymentDetails(chatId, userId, gid, mid, msgId, country || '');
   }
   if (data.startsWith('paid:')) {
-    const [, gid, mid] = data.split(':');
+    const [, gid, mid, country] = data.split(':');
     const group = DB.groups.find((g) => g.id === gid);
     const method = DB.paymentMethods[mid];
     if (!group || !method) return showGroupList(chatId, userId, msgId);
-    userStates.set(userId, { step: 'await_proof', data: { groupId: gid, methodId: mid } });
+    const backCountry = country === 'in' || mid === 'india_qr' ? 'in' : 'bd';
+    userStates.set(userId, { step: 'await_proof', data: { groupId: gid, methodId: mid, country: backCountry } });
     const isEn = getLang(userId) === 'en';
     const text =
       `📤 <b>${isEn ? 'Submit Payment Proof' : 'পেমেন্ট প্রমাণ জমা দিন'}</b>\n` +
       `━━━━━━━━━━━━━━━━━━━━\n` +
       `👑 ${esc(group.name)} · ${method.emoji} ${esc(isEn ? method.nameEn : method.nameBn)}\n\n` +
       (isEn
-        ? '1️⃣ First, send your <b>Payment Screenshot (Photo)</b>.\n2️⃣ Then send your <b>TrxID</b> or the <b>last 4 digits</b> of the sender number.\n<i>(Or include TrxID / last 4 digits directly in the photo caption!)</i>'
-        : '১️⃣ প্রথমে আপনার পেমেন্টের <b>স্ক্রিনশট (ছবি)</b> পাঠান।\n২️⃣ এরপর <b>TrxID</b> অথবা যে নাম্বার থেকে টাকা দিয়েছেন তার <b>শেষ ৪ ডিজিট</b> লিখুন।\n<i>(চাইলে স্ক্রিনশটের ক্যাপশনেই লিখে একসাথে পাঠাতে পারেন!)</i>');
+        ? '1️⃣ First, send your <b>Payment Screenshot (Photo)</b>.\n2️⃣ Then send your <b>TrxID / UTR</b> or the <b>last 4 digits</b> of the sender number.\n<i>(Or include TrxID / last 4 digits directly in the photo caption!)</i>'
+        : '১️⃣ প্রথমে আপনার পেমেন্টের <b>স্ক্রিনশট (ছবি)</b> পাঠান।\n২️⃣ এরপর <b>TrxID / UTR</b> অথবা যে নাম্বার থেকে টাকা দিয়েছেন তার <b>শেষ ৪ ডিজিট</b> লিখুন।\n<i>(চাইলে স্ক্রিনশটের ক্যাপশনেই লিখে একসাথে পাঠাতে পারেন!)</i>');
     return sendOrEdit(chatId, msgId, text, {
-      inline_keyboard: [[{ text: isEn ? '⬅️ Back / Cancel' : '⬅️ ব্যাক / বাতিল', callback_data: `pay:${gid}:${mid}` }]],
+      inline_keyboard: [[{ text: isEn ? '⬅️ Back / Cancel' : '⬅️ পিছনে / বাতিল', callback_data: `pay:${gid}:${mid}:${backCountry}` }]],
     });
   }
 
@@ -3147,20 +3279,57 @@ async function handleCallback(cb) {
     });
   }
 
+  if (data.startsWith('adm_pqr:')) {
+    if (!hasPerm(userId, 'managePayments')) return deny();
+    const mid = data.slice(8);
+    userStates.set(userId, { step: 'adm_pay_qr', data: { methodId: mid } });
+    return sendOrEdit(
+      chatId,
+      msgId,
+      '🖼️ <b>QR কোড ছবি পাঠান</b>\n━━━━━━━━━━━━━━━━━━━━\nআপনার পেমেন্ট QR কোডের <b>ছবি (Photo)</b> অথবা সঠিক <code>https://</code> ইমেজ লিংক পাঠান।\n<i>(মুছে ফেলতে চাইলে <code>clear</code> লিখুন)</i>',
+      { inline_keyboard: [[{ text: '⬅️ ব্যাক', callback_data: `adm_p:${mid}` }]] }
+    );
+  }
+  if (data.startsWith('adm_wpref:')) {
+    if (!hasPerm(userId, 'manageTexts')) return deny();
+    const mode = data.slice(10);
+    if (mode === 'hello' || mode === 'hey' || mode === 'off') {
+      DB.settings.welcomePrefixMode = mode;
+      scheduleSave();
+    }
+    return showAdminTexts(chatId, userId, msgId);
+  }
+
   /* --- TEXTS & LINKS & AUTO-POST SETTINGS --- */
   if (data.startsWith('adm_t:')) {
     if (!hasPerm(userId, 'manageTexts')) return deny();
     const field = data.slice(6);
     userStates.set(userId, { step: 'adm_edit_text', data: { field } });
     const labels = {
-      wbn: 'নতুন বাংলা ওয়েলকাম মেসেজ পাঠান',
-      wen: 'Send new English welcome message',
+      wbn:
+        '<b>নতুন বাংলা ওয়েলকাম মেসেজ পাঠান</b>\n\n' +
+        '💡 <b>অটো নাম লেখার নিয়ম:</b>\n' +
+        'যেখানে ইউজারের নাম দেখাতে চান সেখানে <code>{name}</code> বা <code>{first_name}</code> লিখুন।\n' +
+        'উদাহরণ:\n' +
+        '<code>হ্যালো {name}! 👋\nআমাদের প্রিমিয়াম স্টোরে স্বাগতম...</code>\n' +
+        '<i>(অথবা <code>হেই {name}! 🎉</code> লিখতে পারেন। আর আপনি <code>{name}</code> না লিখলেও বট নিজেই মেসেজের শুরুতে সিলেক্ট করা গ্রিটিং ও ইউজারের নাম বসিয়ে দেবে!)</i>',
+      wen:
+        '<b>Send new English welcome message</b>\n\n' +
+        '💡 <b>Auto Name Guide:</b>\n' +
+        'Use <code>{name}</code> or <code>{first_name}</code> anywhere to show the user\'s name.\n' +
+        'Example:\n' +
+        '<code>Hello {name}! 👋\nWelcome to our VIP store...</code>\n' +
+        '<i>(Or <code>Hey {name}! 🎉</code>. If omitted, the bot auto-adds the selected greeting + name at the top!)</i>',
       wimg: 'ওয়েলকাম ব্যানার ছবি (Photo বা URL) পাঠান (মুছতে clear লিখুন)',
       hbn: 'নতুন "কীভাবে কিনব?" গাইড (বাংলা) পাঠান',
       hen: 'Send new "How to Buy" guide (English)',
       turl: 'টিউটোরিয়াল ভিডিও লিংক (https://...) পাঠান (মুছতে clear লিখুন)',
     };
-    return sendOrEdit(chatId, msgId, `✏️ <b>${labels[field] || field}</b>:`, {
+    const promptBody =
+      field === 'wbn' || field === 'wen'
+        ? `✏️ ${labels[field]}`
+        : `✏️ <b>${labels[field] || field}:</b>`;
+    return sendOrEdit(chatId, msgId, promptBody, {
       inline_keyboard: [[{ text: '⬅️ ব্যাক', callback_data: 'adm_texts' }]],
     });
   }
@@ -3709,6 +3878,7 @@ async function createAndSubmitOrder(chatId, user, groupId, methodId, screenshotF
   }
 
   const isBinance = method.currency === 'USDT';
+  const isIndiaQr = method.id === 'india_qr';
   const order = {
     id: DB.orderSeq++,
     userId: user.id,
@@ -3719,7 +3889,7 @@ async function createAndSubmitOrder(chatId, user, groupId, methodId, screenshotF
     methodId: method.id,
     methodName: `${method.nameEn}`,
     amount: isBinance ? group.priceUsd : group.priceBdt,
-    currency: isBinance ? 'USDT' : 'BDT',
+    currency: isBinance ? 'USDT' : isIndiaQr ? 'INR' : 'BDT',
     trxId,
     proofType,
     screenshotFileId: screenshotFileId || '',
@@ -3841,16 +4011,22 @@ async function handleMessage(msg) {
       }
       userStates.set(userId, {
         step: 'await_trx',
-        data: { groupId: st.data.groupId, methodId: st.data.methodId, screenshotFileId: fileId },
+        data: {
+          groupId: st.data.groupId,
+          methodId: st.data.methodId,
+          country: st.data.country || '',
+          screenshotFileId: fileId,
+        },
       });
+      const backSuffix = st.data.country ? `:${st.data.country}` : '';
       return tgCall('sendMessage', {
         chat_id: chatId,
         text: isEn
-          ? '✅ Screenshot received!\n\n2️⃣ Now please send your <b>TrxID</b> OR the <b>last 4 digits</b> of the number you paid from:'
-          : '✅ স্ক্রিনশট পাওয়া গেছে!\n\n২️⃣ এখন আপনার <b>TrxID</b> অথবা যে নাম্বার থেকে টাকা দিয়েছেন তার <b>শেষ ৪ ডিজিট</b> লিখে পাঠান:',
+          ? '✅ Screenshot received!\n\n2️⃣ Now please send your <b>TrxID / UTR</b> OR the <b>last 4 digits</b> of the number you paid from:'
+          : '✅ স্ক্রিনশট পাওয়া গেছে!\n\n২️⃣ এখন আপনার <b>TrxID / UTR</b> অথবা যে নাম্বার থেকে টাকা দিয়েছেন তার <b>শেষ ৪ ডিজিট</b> লিখে পাঠান:',
         parse_mode: 'HTML',
         reply_markup: {
-          inline_keyboard: [[{ text: isEn ? '⬅️ Back / Cancel' : '⬅️ ব্যাক / বাতিল', callback_data: `pay:${st.data.groupId}:${st.data.methodId}` }]],
+          inline_keyboard: [[{ text: isEn ? '⬅️ Back / Cancel' : '⬅️ পিছনে / বাতিল', callback_data: `pay:${st.data.groupId}:${st.data.methodId}${backSuffix}` }]],
         },
       });
     }
@@ -4030,6 +4206,30 @@ async function handleMessage(msg) {
     const m = DB.paymentMethods[st.data.methodId];
     if (m) { m.instructionsBn = text; m.instructionsEn = text; scheduleSave(); }
     userStates.delete(userId);
+    return showAdminPaymentEdit(chatId, userId, st.data.methodId, null);
+  }
+  if (st.step === 'adm_pay_qr') {
+    if (!hasPerm(userId, 'managePayments')) return;
+    const m = DB.paymentMethods[st.data.methodId];
+    if (m) {
+      if (text.toLowerCase() === 'clear') {
+        m.qrPhoto = '';
+      } else if (Array.isArray(msg.photo) && msg.photo.length > 0) {
+        m.qrPhoto = msg.photo[msg.photo.length - 1].file_id;
+      } else {
+        const cleanUrl = safeUrl(text);
+        if (!cleanUrl) {
+          return tgCall('sendMessage', {
+            chat_id: chatId,
+            text: '⚠️ অনুগ্রহ করে QR কোডের একটি ছবি (Photo) অথবা সঠিক https:// লিংক পাঠান (মুছতে clear লিখুন)।',
+          });
+        }
+        m.qrPhoto = cleanUrl;
+      }
+      scheduleSave();
+    }
+    userStates.delete(userId);
+    await tgCall('sendMessage', { chat_id: chatId, text: '✅ QR কোড ছবি আপডেট করা হয়েছে!' });
     return showAdminPaymentEdit(chatId, userId, st.data.methodId, null);
   }
 
